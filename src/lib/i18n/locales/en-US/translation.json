@@ -1162,6 +1162,8 @@
 	"Install from Github URL": "",
 	"Instant Auto-Send After Voice Transcription": "",
 	"Instructions": "",
+	"Auto-mute on silence": "Auto-mute on silence",
+	"Mute": "Mute",
 	"Integration": "",
 	"Integrations": "",
 	"Interface": "",
