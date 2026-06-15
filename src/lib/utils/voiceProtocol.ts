@@ -39,13 +39,36 @@ export const planVoiceProtocolContent = (
 
 	if (typeof content === 'string') {
 		const text = toOptionalText(content);
+		const voiceChunks: string[] = [];
+		let inSpeak = false;
+
+		for (const line of content.split('\n')) {
+			const opener = line.match(/^>\s*🔊\s+(.*)$/);
+			if (opener) {
+				inSpeak = true;
+				voiceChunks.push(opener[1].trim());
+				continue;
+			}
+
+			if (inSpeak) {
+				const continuation = line.match(/^>\s*(.*)$/);
+				if (continuation) {
+					voiceChunks.push(continuation[1].trim());
+				} else {
+					inSpeak = false;
+				}
+			}
+		}
+
+		const voiceContent = voiceChunks.filter(Boolean).join(' ');
+
 		return {
 			requestedChannel: normalizedChannel,
 			hasStructuredContent: false,
 			rawDisplayText: text,
-			rawVoiceText: text,
+			rawVoiceText: voiceContent,
 			displayText: normalizedChannel === 'voice' ? null : text,
-			voiceText: normalizedChannel === 'display' ? null : text
+			voiceText: normalizedChannel === 'display' ? null : voiceContent
 		};
 	}
 

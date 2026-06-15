@@ -122,7 +122,7 @@
 </script>
 
 <div
-	class=" w-full h-full relative flex flex-col bg-white dark:bg-gray-850"
+	class=" w-full h-full relative flex flex-col bg-white dark:bg-black"
 	id="artifacts-container"
 >
 	<div class="w-full h-full flex flex-col flex-1 relative">
@@ -220,7 +220,7 @@
 				</div>
 
 				<button
-					class="self-center pointer-events-auto p-1 rounded-full bg-white dark:bg-gray-850"
+					class="self-center pointer-events-auto p-1 rounded-full bg-white dark:bg-black"
 					on:click={() => {
 						dispatch('close');
 						showControls.set(false);
@@ -239,7 +239,7 @@
 		<div class="flex-1 w-full h-full">
 			<div class=" h-full flex flex-col">
 				{#if contents.length > 0}
-					<div class="max-w-full w-full h-full">
+					<div class="max-w-full w-full h-full dark:bg-black">
 						{#if contents[selectedContentIdx].type === 'iframe'}
 							<iframe
 								bind:this={iframeElement}
@@ -248,7 +248,7 @@
 									contents[selectedContentIdx].content,
 									$config?.ui?.iframe_csp ?? ''
 								)}
-								class="w-full border-0 h-full rounded-none"
+								class="w-full border-0 h-full rounded-none dark:bg-black"
 								sandbox="allow-scripts allow-downloads{($settings?.iframeSandboxAllowForms ?? false)
 									? ' allow-forms'
 									: ''}{($settings?.iframeSandboxAllowSameOrigin ?? false)

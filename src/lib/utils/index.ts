@@ -1022,6 +1022,22 @@ export const removeAllDetails = (content) => {
 	// (replaceOutsideCode splits on ``` fences, which breaks the <details>
 	// regex when the opening and closing tags land in different segments.)
 	content = content.replace(/<details[^>]*>[\s\S]*?<\/details>/gi, '');
+	// Remove inline media blocks and media payload URLs that can carry large
+	// synthesized audio payloads back into the chat transcript.
+	content = content.replace(/<(audio|video|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+	content = content.replace(/<(audio|video|iframe|source|track)\b[^>]*\/?>(?:\s|\n)?/gi, '');
+	content = content.replace(
+		/<img\b[^>]*\bsrc\s*=\s*["']\s*data:[^"'\s<>]+\s*["'][^>]*\/?>(?:\s|\n)?/gi,
+		''
+	);
+	content = content.replace(
+		/<img\b[^>]*\bsrc\s*=\s*data:[^"'\s<>]+[^>]*\/?>(?:\s|\n)?/gi,
+		''
+	);
+	content = content.replace(
+		/data:(?:audio|video)\/[a-z0-9.+-]+(?:;[^,\"]*)?,[A-Za-z0-9+\/_=-]{20,}/gi,
+		''
+	);
 	// Second pass: catch any remaining blocks that live outside code fences
 	return replaceOutsideCode(content, (segment) => {
 		return segment.replace(/<details[^>]*>.*?<\/details>/gis, '');
@@ -1031,32 +1047,13 @@ export const removeAllDetails = (content) => {
 export const processDetails = (content) => {
 	content = removeDetails(content, ['reasoning', 'code_interpreter']);
 
-	// This regex matches <details> tags with type="tool_calls" and captures their attributes to convert them to a string
+	// Strip tool-call display details from model-bound content. Structured
+	// replay should come from message.output/tool messages, not HTML blobs.
 	const detailsRegex = /<details\s+type="tool_calls"([^>]*)>([\s\S]*?)<\/details>/gis;
 	const matches = content.match(detailsRegex);
 	if (matches) {
 		for (const match of matches) {
-			const attributesRegex = /(\w+)="([^"]*)"/g;
-			const attributes = {};
-			let attributeMatch;
-			while ((attributeMatch = attributesRegex.exec(match)) !== null) {
-				attributes[attributeMatch[1]] = attributeMatch[2];
-			}
-
-			// New format: result in body content; Old format: result in attribute
-			let resultText = '';
-			if (attributes.result) {
-				resultText = unescapeHtml(attributes.result);
-			} else {
-				// Extract body content (strip <summary>...</summary>)
-				const bodyMatch = match.match(/<summary>[\s\S]*?<\/summary>\s*([\s\S]*?)\s*<\/details>/i);
-				if (bodyMatch && bodyMatch[1].trim()) {
-					resultText = unescapeHtml(bodyMatch[1].trim());
-				}
-			}
-			if (resultText) {
-				content = content.replace(match, resultText);
-			}
+			content = content.replace(match, '');
 		}
 	}
 

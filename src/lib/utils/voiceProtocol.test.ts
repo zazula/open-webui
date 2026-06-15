@@ -11,10 +11,20 @@ describe('voiceProtocol', () => {
 		expect(normalizeVoiceResponseChannel('invalid')).toBe('both');
 	});
 
-	it('passes plain text to both channels by default', () => {
+	it('keeps plain text on display and silent on voice by default', () => {
 		expect(planVoiceProtocolContent('hello')).toMatchObject({
 			displayText: 'hello',
-			voiceText: 'hello',
+			voiceText: '',
+			hasStructuredContent: false
+		});
+	});
+
+	it('extracts strict speak blocks from rendered blockquotes', () => {
+		expect(
+			planVoiceProtocolContent('Preface\n> 🔊 First line\n> second line\nAfterword', 'both')
+		).toMatchObject({
+			displayText: 'Preface\n> 🔊 First line\n> second line\nAfterword',
+			voiceText: 'First line second line',
 			hasStructuredContent: false
 		});
 	});

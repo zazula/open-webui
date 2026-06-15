@@ -9,10 +9,11 @@ import json
 import logging
 import mimetypes
 import os
+import time
 import uuid
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Optional
+from typing import AsyncIterator, Optional
 
 import aiofiles
 import aiohttp
@@ -26,7 +27,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from pydub import AudioSegment
 from pydub.silence import split_on_silence
@@ -67,6 +68,7 @@ MAX_FILE_SIZE_MB: int = 20
 MAX_FILE_SIZE: int = MAX_FILE_SIZE_MB * 1024 * 1024
 AZURE_MAX_FILE_SIZE_MB: int = 200
 AZURE_MAX_FILE_SIZE: int = AZURE_MAX_FILE_SIZE_MB * 1024 * 1024
+TTS_STREAM_CHUNK_SIZE: int = 1024
 
 SPEECH_CACHE_DIR = CACHE_DIR / 'audio' / 'speech'
 SPEECH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -386,6 +388,44 @@ async def _write_tts_cache(
         await f.write(json.dumps(payload))
 
 
+async def _stream_tts_cache_response(
+    response: aiohttp.ClientResponse,
+    file_path: Path,
+    body_path: Path,
+    payload: dict,
+) -> AsyncIterator[bytes]:
+    temp_file_path = file_path.with_suffix(file_path.suffix + '.tmp')
+    first_chunk = True
+    started_at = time.perf_counter()
+    try:
+        async with aiofiles.open(temp_file_path, 'wb') as f:
+            async for chunk in response.content.iter_chunked(TTS_STREAM_CHUNK_SIZE):
+                if not chunk:
+                    continue
+                yield chunk
+                await f.write(chunk)
+                if first_chunk:
+                    first_chunk = False
+                    log.debug(
+                        'tts-stream first-chunk-bytes=%s duration_ms=%.1f',
+                        len(chunk),
+                        (time.perf_counter() - started_at) * 1000,
+                    )
+
+        os.replace(temp_file_path, file_path)
+        async with aiofiles.open(body_path, 'w') as f:
+            await f.write(json.dumps(payload))
+    except Exception:
+        if temp_file_path.exists():
+            try:
+                temp_file_path.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+    finally:
+        await response.release()
+
+
 async def _tts_openai(request, payload, file_path, file_body_path, user):
     """Generate speech via an OpenAI-compatible TTS endpoint."""
     payload['model'] = request.app.state.config.TTS_MODEL
@@ -411,9 +451,15 @@ async def _tts_openai(request, payload, file_path, file_body_path, user):
         )
         r.raise_for_status()
 
-        audio_data = await r.read()
         content_type = r.headers.get('Content-Type', 'audio/mpeg')
+        if content_type.split(';', 1)[0].strip().lower() == 'audio/mpeg':
+            return StreamingResponse(
+                _stream_tts_cache_response(r, file_path, file_body_path, payload),
+                media_type=content_type,
+                headers={'X-Accel-Buffering': 'no'},
+            )
 
+        audio_data = await r.read()
         if not await asyncio.to_thread(transcode_audio_to_mp3, audio_data, content_type, file_path):
             async with aiofiles.open(file_path, 'wb') as f:
                 await f.write(audio_data)
@@ -436,7 +482,7 @@ async def _tts_elevenlabs(request, payload, file_path, file_body_path, user):
     r = None
     try:
         session = await get_session()
-        async with session.post(
+        r = await session.post(
             f'{ELEVENLABS_API_BASE_URL}/v1/text-to-speech/{voice_id}',
             json={
                 'text': payload['input'],
@@ -449,9 +495,18 @@ async def _tts_elevenlabs(request, payload, file_path, file_body_path, user):
                 'xi-api-key': request.app.state.config.TTS_API_KEY,
             },
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
-        ) as r:
-            r.raise_for_status()
-            await _write_tts_cache(file_path, await r.read(), file_body_path, payload)
+        )
+        r.raise_for_status()
+
+        content_type = r.headers.get('Content-Type', 'audio/mpeg')
+        if content_type.split(';', 1)[0].strip().lower() == 'audio/mpeg':
+            return StreamingResponse(
+                _stream_tts_cache_response(r, file_path, file_body_path, payload),
+                media_type=content_type,
+                headers={'X-Accel-Buffering': 'no'},
+            )
+
+        await _write_tts_cache(file_path, await r.read(), file_body_path, payload)
         return FileResponse(file_path)
     except Exception as exc:
         log.exception(exc)

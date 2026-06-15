@@ -1727,6 +1727,7 @@ async def chat_completion(
         # Chat Params
         stream_delta_chunk_size = form_data.get('params', {}).get('stream_delta_chunk_size')
         reasoning_tags = form_data.get('params', {}).get('reasoning_tags')
+        reasoning_replay_format = form_data.get('params', {}).get('reasoning_replay_format')
 
         # Model Params
         if model_info_params.get('stream_response') is not None:
@@ -1737,6 +1738,9 @@ async def chat_completion(
 
         if model_info_params.get('reasoning_tags') is not None:
             reasoning_tags = model_info_params.get('reasoning_tags')
+
+        if model_info_params.get('reasoning_replay_format') is not None:
+            reasoning_replay_format = model_info_params.get('reasoning_replay_format')
 
         # parent_id signals intent:
         #   null   → new chat (root message, no parent)
@@ -1789,6 +1793,7 @@ async def chat_completion(
             'params': {
                 'stream_delta_chunk_size': stream_delta_chunk_size,
                 'reasoning_tags': reasoning_tags,
+                'reasoning_replay_format': reasoning_replay_format,
                 'function_calling': (
                     'native'
                     if (

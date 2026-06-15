@@ -200,8 +200,69 @@
 
 	let showRateComment = false;
 
+	const escapeHtml = (value: string = '') =>
+		value
+			.replaceAll('&', '&amp;')
+			.replaceAll('<', '&lt;')
+			.replaceAll('>', '&gt;')
+			.replaceAll('"', '&quot;')
+			.replaceAll("'", '&#39;');
+
+	const serializeOutputForDisplay = (output: MessageType['output'] = []) => {
+		let content = '';
+
+		for (const [idx, item] of output.entries()) {
+			const itemType = item?.type ?? '';
+
+			if (itemType === 'message') {
+				for (const contentPart of item?.content ?? []) {
+					const text = contentPart?.text?.trim() ?? '';
+					if (text) {
+						content = `${content}${text}\n`;
+					}
+				}
+				continue;
+			}
+
+			if (itemType === 'reasoning') {
+				const sourceList = (item?.summary?.length ? item.summary : item?.content) ?? [];
+				const reasoningContent = sourceList
+					.map((contentPart) => contentPart?.text ?? '')
+					.join('')
+					.trim();
+
+				if (!reasoningContent) {
+					continue;
+				}
+
+				if (content && !content.endsWith('\n')) {
+					content += '\n';
+				}
+
+				const display = escapeHtml(
+					reasoningContent
+						.split('\n')
+						.map((line) => (line.startsWith('>') ? line : `> ${line}`))
+						.join('\n')
+				);
+
+				const duration = item?.duration ?? 0;
+				const isLastItem = idx === output.length - 1;
+				const done = item?.status === 'completed' || duration > 0 || !isLastItem;
+
+				content += done
+					? `<details type="reasoning" done="true" duration="${duration}">\n<summary>Thought for ${duration} seconds</summary>\n${display}\n</details>\n`
+					: `<details type="reasoning" done="false">\n<summary>Thinking…</summary>\n${display}\n</details>\n`;
+			}
+		}
+
+		return content.trim();
+	};
+
 	$: channelPlan = planVoiceProtocolContent(message?.content, $settings?.responseOutputChannel ?? 'both');
-	$: displayContent = channelPlan.displayText ?? '';
+	$: displayContent = removeAllDetails(
+		serializeOutputForDisplay(message?.output) || channelPlan.displayText || ''
+	);
 	$: speechContent = channelPlan.voiceText ?? channelPlan.displayText ?? '';
 	$: copyableContent = getCopyableVoiceProtocolText(
 		message?.content,

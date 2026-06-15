@@ -1,10 +1,17 @@
 <script lang="ts">
-	import { config, models, settings, showCallOverlay, TTSWorker } from '$lib/stores';
+	import {
+		config,
+		isApp,
+		models,
+		settings,
+		showCallOverlay,
+		TTSWorker
+	} from '$lib/stores';
 	import { onMount, tick, getContext, onDestroy, createEventDispatcher } from 'svelte';
 
 	const dispatch = createEventDispatcher();
 
-	import { blobToFile } from '$lib/utils';
+	import { blobToFile, removeAllDetails } from '$lib/utils';
 	import { generateEmoji } from '$lib/apis';
 	import { synthesizeOpenAISpeech, transcribeAudio } from '$lib/apis/audio';
 
@@ -13,10 +20,19 @@
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import VideoInputMenu from './CallOverlay/VideoInputMenu.svelte';
 	import MicSolid from '$lib/components/icons/MicSolid.svelte';
-	import { KokoroWorker } from '$lib/workers/KokoroWorker';
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
 
 	const i18n = getContext('i18n');
+
+	const isVoiceTraceEnabled = () =>
+		typeof localStorage !== 'undefined' && localStorage.getItem('OPEN_WEBUI_VOICE_TRACE') === '1';
+
+	const logVoiceTrace = (event: string, payload: unknown) => {
+		if (!isVoiceTraceEnabled()) {
+			return;
+		}
+		console.debug(`[voice-trace] ${event}`, payload);
+	};
 
 	export let eventTarget: EventTarget;
 	export let submitPrompt: Function;
@@ -33,6 +49,23 @@
 	let confirmed = false;
 	let interrupted = false;
 	let assistantSpeaking = false;
+
+	let emoji = null;
+	let camera = false;
+	let cameraStream = null;
+
+	let chatStreaming = false;
+	let rmsLevel = 0;
+	let hasStartedSpeaking = false;
+	let transcription = '';
+	let mediaRecorder;
+	let audioStream = null;
+	let audioChunks = [];
+	let speechRecognition;
+	let supportsBrowserStt = false;
+	let useWebStt = false;
+	let speechEndResolver = null;
+
 	let micManualMuted = false;
 	let micAutoMuted = false;
 
@@ -60,16 +93,41 @@
 		? 'text-red-100/90 dark:text-red-100/90'
 		: 'text-gray-500 dark:text-gray-400';
 
-	let emoji = null;
-	let camera = false;
-	let cameraStream = null;
+	const waitForSpeechRecognitionEnd = () =>
+		new Promise((resolve) => {
+			speechEndResolver = resolve;
+		});
 
-	let chatStreaming = false;
-	let rmsLevel = 0;
-	let hasStartedSpeaking = false;
-	let mediaRecorder;
-	let audioStream = null;
-	let audioChunks = [];
+	const stopSpeechRecognition = async () => {
+		if (!speechRecognition) {
+			return;
+		}
+
+		const stoppedAt = performance.now();
+		const endPromise = waitForSpeechRecognitionEnd();
+		logVoiceTrace('stt:browser:stop', { request: 'stop' });
+
+		try {
+			speechRecognition.stop();
+		} catch (error) {
+			console.error('Error stopping speech recognition:', error);
+		}
+
+		await Promise.race([endPromise, sleep(500)]);
+		logVoiceTrace('stt:browser:stop:done', {
+			durationMs: Math.round(performance.now() - stoppedAt)
+		});
+		speechRecognition = null;
+	};
+
+	$: supportsBrowserStt =
+		typeof window !== 'undefined' &&
+		('SpeechRecognition' in window || 'webkitSpeechRecognition' in window);
+	$: settingsSttEngine = $settings?.audio?.stt?.engine ?? '';
+	$: configSttEngine = $config?.audio?.stt?.engine ?? '';
+	$: effectiveSttEngine = configSttEngine === 'web' ? 'web' : settingsSttEngine || configSttEngine;
+	$: useWebStt =
+		supportsBrowserStt && !$isApp && (effectiveSttEngine === 'web' || effectiveSttEngine === '');
 
 	let videoInputDevices = [];
 	let selectedVideoInputDeviceId = null;
@@ -78,7 +136,7 @@
 		const devices = await navigator.mediaDevices.enumerateDevices();
 		videoInputDevices = devices.filter((device) => device.kind === 'videoinput');
 
-		if (!!navigator.mediaDevices.getDisplayMedia) {
+		if (navigator.mediaDevices.getDisplayMedia) {
 			videoInputDevices = [
 				...videoInputDevices,
 				{
@@ -90,12 +148,7 @@
 
 		console.log(videoInputDevices);
 		if (selectedVideoInputDeviceId === null && videoInputDevices.length > 0) {
-			const savedDeviceId = localStorage.getItem('selectedVideoInputDeviceId');
-			if (savedDeviceId && videoInputDevices.some((d) => d.deviceId === savedDeviceId)) {
-				selectedVideoInputDeviceId = savedDeviceId;
-			} else {
-				selectedVideoInputDeviceId = videoInputDevices[0].deviceId;
-			}
+			selectedVideoInputDeviceId = videoInputDevices[0].deviceId;
 		}
 	};
 
@@ -181,16 +234,162 @@
 	const VISUALIZER_BUFFER_LENGTH = 300;
 	const SPEECH_RMS_THRESHOLD = 0.03;
 	const SILENCE_TIMEOUT_MS = 2000;
-
-	const transcribeHandler = async (audioBlob) => {
-		// Create a blob from the audio chunks
-		if (!audioBlob || audioBlob.size < 100) {
-			console.log('Audio blob too small or empty, skipping transcription');
+	const TTS_MONITOR_POLL_INTERVAL_MS = 10;
+	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+	const getRecorderMimeType = () => {
+		try {
+			return mediaRecorder?.mimeType || 'audio/webm';
+		} catch (_error) {
+			return 'audio/webm';
+		}
+	};
+	const queueEmojiLookup = (content: string, cacheKey: string) => {
+		if (!($settings?.showEmojiInCall ?? false) || !content || emojiCache.has(cacheKey)) {
 			return;
 		}
 
+		void generateEmoji(localStorage.token, modelId, content, chatId)
+			.then((generatedEmoji) => {
+				if (generatedEmoji) {
+					emojiCache.set(cacheKey, generatedEmoji);
+				}
+			})
+			.catch((error) => {
+				console.error(error);
+			});
+	};
+
+	const getAudioMimeTypeFromResponse = (contentType: string | null) => {
+		const rawType = contentType?.split(';')[0]?.trim().toLowerCase() ?? 'audio/mpeg';
+		if (typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported(rawType)) {
+			return rawType;
+		}
+
+		return 'audio/mpeg';
+	};
+
+	const waitForSourceBufferUpdateEnd = async (sourceBuffer: SourceBuffer) => {
+		if (!sourceBuffer.updating) {
+			return;
+		}
+
+		await new Promise<void>((resolve, reject) => {
+			const onUpdateEnd = () => {
+				sourceBuffer.removeEventListener('updateend', onUpdateEnd);
+				sourceBuffer.removeEventListener('error', onError);
+				resolve();
+			};
+			const onError = () => {
+				sourceBuffer.removeEventListener('updateend', onUpdateEnd);
+				sourceBuffer.removeEventListener('error', onError);
+				reject(new Error('MediaSource source buffer update failed'));
+			};
+
+			sourceBuffer.addEventListener('updateend', onUpdateEnd, { once: true });
+			sourceBuffer.addEventListener('error', onError, { once: true });
+		});
+	};
+
+	const createStreamingAudioFromResponse = async (res: Response): Promise<Audio> => {
+		if (typeof MediaSource === 'undefined' || !res.body || !res.body.getReader) {
+			const blob = await res.blob();
+			return new Audio(URL.createObjectURL(blob));
+		}
+
+		const mimeType = getAudioMimeTypeFromResponse(res.headers.get('content-type'));
+		if (!MediaSource.isTypeSupported(mimeType)) {
+			const blob = await res.blob();
+			return new Audio(URL.createObjectURL(blob));
+		}
+
+		const mediaSource = new MediaSource();
+		const mediaSourceUrl = URL.createObjectURL(mediaSource);
+		const audio = new Audio(mediaSourceUrl);
+		const reader = res.body.getReader();
+		let sourceBuffer: SourceBuffer | null = null;
+		let resolved = false;
+
+		const ready = new Promise<Audio>((resolve, reject) => {
+			const finalize = () => {
+				if (!resolved) {
+					resolved = true;
+					resolve(audio);
+				}
+			};
+
+			const cleanup = () => {
+				mediaSource.removeEventListener('sourceopen', onSourceOpen);
+				mediaSource.removeEventListener('sourceended', onSourceEnded);
+				mediaSource.removeEventListener('error', onSourceError);
+				audio.removeEventListener('error', onAudioError);
+			};
+
+			const onSourceOpen = async () => {
+				try {
+					sourceBuffer = mediaSource.addSourceBuffer(mimeType);
+
+					while (true) {
+						const { done, value } = await reader.read();
+						if (done) {
+							if (mediaSource.readyState === 'open') {
+								mediaSource.endOfStream();
+							}
+							break;
+						}
+
+						if (!value || value.byteLength === 0) {
+							continue;
+						}
+
+						while (sourceBuffer.updating) {
+							await waitForSourceBufferUpdateEnd(sourceBuffer);
+						}
+
+						sourceBuffer.appendBuffer(value);
+						finalize();
+						await waitForSourceBufferUpdateEnd(sourceBuffer);
+					}
+				} catch (error) {
+					cleanup();
+					reject(error as Error);
+				}
+			};
+
+			const onSourceEnded = () => {
+				finalize();
+				cleanup();
+			};
+
+			const onSourceError = (error: Event) => {
+				cleanup();
+				reject(new Error(`MediaSource error: ${String(error)}`));
+			};
+
+			const onAudioError = () => {
+				cleanup();
+				reject(new Error('Audio playback initialization failed'));
+			};
+
+			mediaSource.addEventListener('sourceopen', onSourceOpen, { once: true });
+			mediaSource.addEventListener('sourceended', onSourceEnded, { once: true });
+			mediaSource.addEventListener('error', onSourceError, { once: true });
+			audio.addEventListener('error', onAudioError, { once: true });
+		});
+
+		audio.preload = 'auto';
+		return ready;
+	};
+
+	const transcribeHandler = async (audioBlob) => {
+		// Create a blob from the audio chunks
 		await tick();
-		const file = blobToFile(audioBlob, 'recording.wav');
+		const ext = (audioBlob?.type || '').includes('webm') ? 'webm' : 'wav';
+		const file = blobToFile(audioBlob, `recording.${ext}`);
+		const sttStart = performance.now();
+		logVoiceTrace('stt:upload:start', {
+			sizeBytes: file.size,
+			path: 'server'
+		});
 
 		const res = await transcribeAudio(
 			localStorage.token,
@@ -202,6 +401,10 @@
 		});
 
 		if (res) {
+			logVoiceTrace('stt:response:done', {
+				durationMs: Math.round(performance.now() - sttStart),
+				textLength: res.text?.length ?? 0
+			});
 			console.log(res.text);
 
 			if (res.text !== '') {
@@ -240,8 +443,19 @@
 					];
 				}
 
-				const audioBlob = new Blob(_audioChunks, { type: 'audio/wav' });
-				await transcribeHandler(audioBlob);
+				if (useWebStt) {
+					await stopSpeechRecognition();
+					const text = transcription.trim();
+					transcription = '';
+
+					if (text) {
+						const _responses = await submitPrompt(text, { _raw: true });
+						console.log(_responses);
+					}
+				} else {
+					const audioBlob = new Blob(_audioChunks, { type: getRecorderMimeType() });
+					await transcribeHandler(audioBlob);
+				}
 
 				confirmed = false;
 				loading = false;
@@ -269,11 +483,6 @@
 					}
 				});
 			}
-
-			if (audioStream) {
-				// hardware track muting disabled to prevent backend translation errors with malformed WebM files
-			}
-
 			mediaRecorder = new MediaRecorder(audioStream);
 
 			mediaRecorder.onstart = () => {
@@ -292,26 +501,64 @@
 				stopRecordingCallback();
 			};
 
+			if (useWebStt && !speechRecognition) {
+				transcription = '';
+				const webSttStartedAt = performance.now();
+				speechRecognition = new (window.SpeechRecognition || window.webkitSpeechRecognition)();
+				speechRecognition.continuous = true;
+				speechRecognition.interimResults = true;
+
+				if ($settings?.audio?.stt?.language) {
+					speechRecognition.lang = $settings.audio.stt.language;
+				}
+
+				logVoiceTrace('stt:browser:start', {
+					language: speechRecognition.lang
+				});
+
+				speechRecognition.onresult = async (event) => {
+					const latestResult = event.results[event.results.length - 1];
+					if (latestResult?.isFinal) {
+						const transcript = latestResult[0]?.transcript ?? '';
+						transcription = `${transcription}${transcript}`;
+						logVoiceTrace('stt:browser:result', {
+							transcriptLength: transcript.length,
+							totalLength: transcription.length,
+							durationMs: Math.round(performance.now() - webSttStartedAt)
+						});
+					}
+
+					await tick();
+				};
+
+				speechRecognition.onend = () => {
+					logVoiceTrace('stt:browser:end', {
+						durationMs: Math.round(performance.now() - webSttStartedAt),
+						totalLength: transcription.length
+					});
+					if (speechEndResolver) {
+						speechEndResolver();
+						speechEndResolver = null;
+					}
+				};
+
+				speechRecognition.onerror = (event) => {
+					console.log(event);
+					logVoiceTrace('stt:browser:error', {
+						error: event?.error,
+						message: event?.message
+					});
+					if (event?.error !== 'aborted') {
+						toast.error($i18n.t(`Speech recognition error: {{error}}`, { error: event.error }));
+					}
+					stopAudioStream();
+				};
+
+				speechRecognition.start();
+			}
+
 			analyseAudio(audioStream);
 		}
-	};
-
-	const stopAudioStream = async () => {
-		try {
-			if (mediaRecorder) {
-				mediaRecorder.stop();
-			}
-		} catch (error) {
-			console.log('Error stopping audio stream:', error);
-		}
-
-		if (!audioStream) return;
-
-		audioStream.getAudioTracks().forEach(function (track) {
-			track.stop();
-		});
-
-		audioStream = null;
 	};
 
 	const pauseMicCapture = async () => {
@@ -324,6 +571,28 @@
 		} catch (error) {
 			console.log('Error pausing mic capture:', error);
 		}
+
+		await stopSpeechRecognition();
+	};
+
+	const stopAudioStream = async () => {
+		try {
+			if (mediaRecorder) {
+				mediaRecorder.stop();
+			}
+		} catch (error) {
+			console.log('Error stopping audio stream:', error);
+		}
+
+		await stopSpeechRecognition();
+
+		if (!audioStream) return;
+
+		audioStream.getAudioTracks().forEach(function (track) {
+			track.stop();
+		});
+
+		audioStream = null;
 	};
 
 	// Function to calculate the RMS level from time domain data
@@ -360,8 +629,8 @@
 					return;
 				}
 
-				if (isMicCaptureMuted() || (assistantSpeaking && !($settings?.voiceInterruption ?? false))) {
-					// Suppress mic input when muted or when assistant is speaking without interruption enabled
+				if (assistantSpeaking && !($settings?.voiceInterruption ?? false)) {
+					// Mute the audio if the assistant is speaking
 					analyser.maxDecibels = 0;
 					analyser.minDecibels = -1;
 				} else {
@@ -372,13 +641,9 @@
 				analyser.getByteTimeDomainData(timeDomainData);
 				analyser.getByteFrequencyData(domainData);
 
-				// Calculate RMS level from time domain data
+				// RMS is a better speech signal than raw frequency-bin presence, which often
+				// never reaches absolute zero on live microphone streams.
 				rmsLevel = calculateRMS(timeDomainData);
-
-				if (isMicCaptureMuted() || (assistantSpeaking && !($settings?.voiceInterruption ?? false))) {
-					rmsLevel = 0;
-				}
-
 				const hasSound = rmsLevel >= SPEECH_RMS_THRESHOLD;
 				if (hasSound) {
 					// BIG RED TEXT
@@ -395,18 +660,16 @@
 					lastSoundTime = Date.now();
 				}
 
-				// Start silence detection only after initial speech/noise has been detected
-				if (hasStartedSpeaking) {
-					if (Date.now() - lastSoundTime > SILENCE_TIMEOUT_MS) {
-						confirmed = true;
-						micAutoMuted = true;
-						micManualMuted = false;
+				// Start silence detection only after initial speech has been detected.
+				if (hasStartedSpeaking && Date.now() - lastSoundTime > SILENCE_TIMEOUT_MS) {
+					confirmed = true;
+					micAutoMuted = true;
+					micManualMuted = false;
 
-						if (mediaRecorder) {
-							console.log('%c%s', 'color: red; font-size: 20px;', '🔇 Silence detected');
-							mediaRecorder.stop();
-							return;
-						}
+					if (mediaRecorder) {
+						console.log('%c%s', 'color: red; font-size: 20px;', '🔇 Silence detected');
+						mediaRecorder.stop();
+						return;
 					}
 				}
 
@@ -456,8 +719,7 @@
 						}
 
 						speechSynthesis.speak(currentUtterance);
-						currentUtterance.onend = async (e) => {
-							await new Promise((r) => setTimeout(r, 200));
+						currentUtterance.onend = (e) => {
 							resolve(e);
 						};
 					}
@@ -485,12 +747,14 @@
 						})
 						.catch((error) => {
 							console.error(error);
+							resolve(error);
 						});
 
-					audioElement.onended = async (e) => {
-						await new Promise((r) => setTimeout(r, 100));
+					audioElement.onended = (e) => {
 						resolve(e);
 					};
+				} else {
+					resolve(null);
 				}
 			});
 		} else {
@@ -521,21 +785,39 @@
 
 	let audioAbortController = new AbortController();
 
-	// Audio cache map where key is the content and value is the Audio object.
-	const audioCache = new Map();
-	const emojiCache = new Map();
+	// Audio cache map where key is the content and value is the generated audio object or browser-speech marker.
+	const audioCache = new Map<string, Audio | true>();
+	const audioInFlight = new Map<string, Promise<Audio | true | undefined>>();
+	const emojiCache = new Map<string, string>();
+	const getAudioCacheKey = (content: string, voiceId: string) => `${voiceId}:${content}`;
 
-	const fetchAudio = async (content) => {
-		if (!audioCache.has(content)) {
+	type CallOverlayQueueItem = {
+		content: string;
+		cacheKey: string;
+		voiceId: string;
+		enqueuedAtMs: number;
+	};
+
+	let messages: Record<string, CallOverlayQueueItem[]> = {};
+
+	const startAudioFetch = async (
+		content: string,
+		voiceId: string
+	): Promise<Audio | true | undefined> => {
+		const cacheKey = getAudioCacheKey(content, voiceId);
+		queueEmojiLookup(content, cacheKey);
+
+		if (audioCache.has(cacheKey)) {
+			return audioCache.get(cacheKey);
+		}
+
+		if (audioInFlight.has(cacheKey)) {
+			return audioInFlight.get(cacheKey);
+		}
+
+		const request = (async () => {
+			let result: Audio | true | undefined;
 			try {
-				// Set the emoji for the content if needed
-				if ($settings?.showEmojiInCall ?? false) {
-					const emoji = await generateEmoji(localStorage.token, modelId, content, chatId);
-					if (emoji) {
-						emojiCache.set(content, emoji);
-					}
-				}
-
 				if ($settings.audio?.tts?.engine === 'browser-kokoro') {
 					const url = await $TTSWorker
 						.generate({
@@ -545,91 +827,181 @@
 						.catch((error) => {
 							console.error(error);
 							toast.error(`${error}`);
+							return null;
 						});
 
 					if (url) {
-						audioCache.set(content, new Audio(url));
+						result = new Audio(url);
+						audioCache.set(cacheKey, result);
 					}
 				} else if ($config.audio.tts.engine !== '') {
-					const res = await synthesizeOpenAISpeech(localStorage.token, getVoiceId(), content).catch(
-						(error) => {
+					const ttsRequestStart = performance.now();
+					logVoiceTrace('tts:request:start', {
+						contentLength: content.length,
+						cacheKey
+					});
+					const requestTts = () =>
+						synthesizeOpenAISpeech(localStorage.token, getVoiceId(), content).catch((error) => {
 							console.error(error);
 							return null;
-						}
-					);
+						});
+
+					const res = await requestTts();
 
 					if (res) {
-						const blob = await res.blob();
-						const blobUrl = URL.createObjectURL(blob);
-						audioCache.set(content, new Audio(blobUrl));
+						logVoiceTrace('tts:response:headers', {
+							cacheKey,
+							contentLength: content.length,
+							contentType: res.headers.get('content-type'),
+							durationMs: Math.round(performance.now() - ttsRequestStart)
+						});
+						try {
+							result = await createStreamingAudioFromResponse(res);
+						} catch (error) {
+							console.error('Streaming TTS failed, falling back to buffered playback:', error);
+							const retryRes = await requestTts();
+							if (retryRes) {
+								const blob = await retryRes.blob();
+								const blobUrl = URL.createObjectURL(blob);
+								result = new Audio(blobUrl);
+							}
+						}
+						logVoiceTrace('tts:response:first-byte', {
+							cacheKey,
+							contentLength: content.length,
+							durationMs: Math.round(performance.now() - ttsRequestStart)
+						});
+						audioCache.set(cacheKey, result);
 					}
 				} else {
-					audioCache.set(content, true);
+					result = true;
+					audioCache.set(cacheKey, result);
 				}
 			} catch (error) {
 				console.error('Error synthesizing speech:', error);
 			}
-		}
+			return result;
+		})();
 
-		return audioCache.get(content);
+		audioInFlight.set(cacheKey, request);
+
+		try {
+			return await request;
+		} finally {
+			audioInFlight.delete(cacheKey);
+		}
 	};
 
-	let messages = {};
+	const ensureAudioReady = async (item: CallOverlayQueueItem) => {
+		const cached = audioCache.get(item.cacheKey);
+		if (cached !== undefined) {
+			return cached;
+		}
+
+		if (audioInFlight.has(item.cacheKey)) {
+			await audioInFlight.get(item.cacheKey);
+			return audioCache.get(item.cacheKey);
+		}
+
+		return startAudioFetch(item.content, item.voiceId);
+	};
 
 	const monitorAndPlayAudio = async (id, signal) => {
 		while (!signal.aborted) {
-			if (messages[id] && messages[id].length > 0) {
-				// Retrieve the next content string from the queue
-				const content = messages[id].shift(); // Dequeues the content for playing
+			const queue = messages[id];
 
-				if (audioCache.has(content)) {
-					// If content is available in the cache, play it
-
-					// Set the emoji for the content if available
-					if (($settings?.showEmojiInCall ?? false) && emojiCache.has(content)) {
-						emoji = emojiCache.get(content);
-					} else {
-						emoji = null;
-					}
-
-					if ($config.audio.tts.engine !== '') {
-						try {
-							console.log(
-								'%c%s',
-								'color: red; font-size: 20px;',
-								`Playing audio for content: ${content}`
-							);
-
-							const audio = audioCache.get(content);
-							await playAudio(audio); // Here ensure that playAudio is indeed correct method to execute
-							console.log(`Played audio for content: ${content}`);
-							await new Promise((resolve) => setTimeout(resolve, 200)); // Wait before retrying to reduce tight loop
-						} catch (error) {
-							console.error('Error playing audio:', error);
-						}
-					} else {
-						await speakSpeechSynthesisHandler(content);
-					}
-				} else {
-					// If not available in the cache, push it back to the queue and delay
-					messages[id].unshift(content); // Re-queue the content at the start
-					console.log(`Audio for "${content}" not yet available in the cache, re-queued...`);
-					await new Promise((resolve) => setTimeout(resolve, 200)); // Wait before retrying to reduce tight loop
+			if (!queue || queue.length === 0) {
+				if (finishedMessages[id]) {
+					assistantSpeaking = false;
+					console.log(`Audio monitoring and playing stopped for message ID ${id}`);
+					break;
 				}
-			} else if (finishedMessages[id] && messages[id] && messages[id].length === 0) {
-				// If the message is finished and there are no more messages to process, break the loop
-				assistantSpeaking = false;
-				break;
+
+				await sleep(TTS_MONITOR_POLL_INTERVAL_MS);
+				continue;
+			}
+
+			const item = queue.shift();
+			if (!item || !item.content || !item.cacheKey) {
+				continue;
+			}
+
+			if (($settings?.showEmojiInCall ?? false) && emojiCache.has(item.cacheKey)) {
+				emoji = emojiCache.get(item.cacheKey);
 			} else {
-				// No messages to process, sleep for a bit
-				await new Promise((resolve) => setTimeout(resolve, 200));
+				emoji = null;
+			}
+
+			const fetchWaitStartedAt = performance.now();
+			const audio = await ensureAudioReady(item);
+			if (signal.aborted) {
+				break;
+			}
+
+			if (audio === true) {
+				await speakSpeechSynthesisHandler(item.content);
+				logVoiceTrace('tts:play:browser', {
+					contentLength: item.content.length,
+					queueLatencyMs: Math.round(performance.now() - item.enqueuedAtMs),
+					fetchMs: Math.round(performance.now() - fetchWaitStartedAt)
+				});
+			} else if (audio && audio instanceof Audio) {
+				const ttsPlayStart = performance.now();
+				console.log(
+					'%c%s',
+					'color: red; font-size: 20px;',
+					`Playing audio for content: ${item.content}`
+				);
+
+				try {
+					await playAudio(audio);
+					logVoiceTrace('tts:play:audio', {
+						contentLength: item.content.length,
+						queueLatencyMs: Math.round(performance.now() - item.enqueuedAtMs),
+						fetchMs: Math.round(performance.now() - fetchWaitStartedAt),
+						durationMs: Math.round(performance.now() - ttsPlayStart)
+					});
+				} catch (error) {
+					console.error('Error playing audio:', error);
+					logVoiceTrace('tts:play:error', {
+						contentLength: item.content.length,
+						error: `${error}`
+					});
+				}
+			}
+
+			if (audio === undefined) {
+				if (finishedMessages[id]) {
+					console.log(`Audio for "${item.content}" unavailable after turn end; skipping.`);
+				} else {
+					// Cache miss despite waiting. Requeue and retry so we don't drop playback silently.
+					queue.push(item);
+					await sleep(TTS_MONITOR_POLL_INTERVAL_MS);
+				}
 			}
 		}
-		console.log(`Audio monitoring and playing stopped for message ID ${id}`);
+	};
+
+	const applyAutoMute = async () => {
+		micAutoMuted = true;
+		micManualMuted = false;
+	};
+
+	const handleMicToggle = async () => {
+		if (isMicCaptureMuted()) {
+			micManualMuted = false;
+			micAutoMuted = false;
+			await startRecording();
+		} else {
+			micManualMuted = true;
+			micAutoMuted = false;
+			await pauseMicCapture();
+		}
 	};
 
 	const chatStartHandler = async (e) => {
 		const { id } = e.detail;
+		logVoiceTrace('tts:stream:start', { id });
 
 		chatStreaming = true;
 
@@ -657,18 +1029,36 @@
 		// there will be many sentences for the same "id"
 
 		if (currentMessageId === id) {
-			console.log(`Received chat event for message ID ${id}: ${content}`);
+			logVoiceTrace('tts:stream:chunk', { id, contentLength: content?.length ?? 0 });
+				console.log(`Received chat event for message ID ${id}: ${content}`);
 
 			try {
-				if (messages[id] === undefined) {
-					messages[id] = [content];
-				} else {
-					messages[id].push(content);
+				const sanitizedContent = removeAllDetails(
+					typeof content === 'string' ? content : `${content ?? ''}`
+				);
+				if (!sanitizedContent) {
+					return;
 				}
 
-				console.log(content);
+				const contentValue = String(sanitizedContent).trim();
+				const voiceId = getVoiceId();
+				const cacheKey = getAudioCacheKey(contentValue, voiceId);
+				const item = {
+					content: contentValue,
+					cacheKey,
+					voiceId,
+					enqueuedAtMs: performance.now()
+				};
 
-				fetchAudio(content);
+				if (messages[id] === undefined) {
+					messages[id] = [item];
+				} else {
+					messages[id].push(item);
+				}
+
+				console.log(contentValue);
+
+				startAudioFetch(contentValue, voiceId);
 			} catch (error) {
 				console.error('Failed to fetch or play audio:', error);
 			}
@@ -678,51 +1068,13 @@
 	const chatFinishHandler = async (e) => {
 		const { id, content } = e.detail;
 		// "content" here is the entire message from the assistant
+		logVoiceTrace('tts:stream:finish', {
+			id,
+			contentLength: (content || '').length
+		});
 		finishedMessages[id] = true;
 
 		chatStreaming = false;
-	};
-
-	const applyAutoMute = async () => {
-		micAutoMuted = true;
-		micManualMuted = false;
-	};
-
-	const handleMicToggle = async () => {
-		if (isMicCaptureMuted()) {
-			micManualMuted = false;
-			micAutoMuted = false;
-			await startRecording();
-		} else {
-			micManualMuted = true;
-			micAutoMuted = false;
-			await pauseMicCapture();
-		}
-
-		if (isMicCaptureMuted() && hasStartedSpeaking) {
-			// Abort the ongoing recording so it doesn't accidentally send a partial sentence
-			hasStartedSpeaking = false;
-			confirmed = false;
-			audioChunks = [];
-			if (mediaRecorder && mediaRecorder.state === 'recording') {
-				mediaRecorder.stop();
-			}
-		}
-	};
-
-	const handleKeydown = (e: KeyboardEvent) => {
-		// Only handle M key when not typing in an input/textarea
-		if (e.key === 'm' || e.key === 'M') {
-			const target = e.target as HTMLElement;
-			if (
-				target.tagName !== 'INPUT' &&
-				target.tagName !== 'TEXTAREA' &&
-				!target.isContentEditable
-			) {
-				e.preventDefault();
-				void handleMicToggle();
-			}
-		}
 	};
 
 	onMount(async () => {
@@ -762,8 +1114,6 @@
 		eventTarget.addEventListener('chat', chatEventHandler);
 		eventTarget.addEventListener('chat:finish', chatFinishHandler);
 
-		document.addEventListener('keydown', handleKeydown);
-
 		return async () => {
 			await stopAllAudio();
 
@@ -772,8 +1122,6 @@
 			eventTarget.removeEventListener('chat:start', chatStartHandler);
 			eventTarget.removeEventListener('chat', chatEventHandler);
 			eventTarget.removeEventListener('chat:finish', chatFinishHandler);
-
-			document.removeEventListener('keydown', handleKeydown);
 
 			audioAbortController.abort();
 			await tick();
@@ -794,9 +1142,6 @@
 		eventTarget.removeEventListener('chat:start', chatStartHandler);
 		eventTarget.removeEventListener('chat', chatEventHandler);
 		eventTarget.removeEventListener('chat:finish', chatFinishHandler);
-
-		document.removeEventListener('keydown', handleKeydown);
-
 		audioAbortController.abort();
 
 		await tick();
@@ -992,42 +1337,19 @@
 			{/if}
 		</div>
 
-		<div class="flex flex-col items-center gap-4 pb-4 w-full">
-			<button
-				type="button"
-				class="z-10"
-				on:click={() => {
-					if (assistantSpeaking) {
-						stopAllAudio();
-					}
-				}}
-			>
-				<div class="line-clamp-1 text-sm font-medium">
-					{#if loading}
-						{$i18n.t('Thinking...')}
-					{:else if isMuted}
-						{statusText}
-					{:else if assistantSpeaking}
-						{$i18n.t('Tap to interrupt')}
-					{:else}
-						{$i18n.t('Listening...')}
-					{/if}
-				</div>
-			</button>
-
-			<div class="flex items-center justify-center gap-4 z-10">
+		<div class="flex justify-between items-center pb-2 w-full">
+			<div>
 				{#if camera}
 					<VideoInputMenu
 						devices={videoInputDevices}
 						on:change={async (e) => {
 							console.log(e.detail);
 							selectedVideoInputDeviceId = e.detail;
-							localStorage.setItem('selectedVideoInputDeviceId', e.detail);
 							await stopVideoStream();
 							await startVideoStream();
 						}}
 					>
-						<button class="p-3 rounded-full bg-gray-50 dark:bg-gray-900" type="button">
+						<button class=" p-3 rounded-full bg-gray-50 dark:bg-gray-900" type="button">
 							<svg
 								xmlns="http://www.w3.org/2000/svg"
 								viewBox="0 0 20 20"
@@ -1045,7 +1367,7 @@
 				{:else}
 					<Tooltip content={$i18n.t('Camera')}>
 						<button
-							class="p-3 rounded-full bg-gray-50 dark:bg-gray-900"
+							class=" p-3 rounded-full bg-gray-50 dark:bg-gray-900"
 							type="button"
 							on:click={async () => {
 								await navigator.mediaDevices.getUserMedia({ video: true });
@@ -1074,26 +1396,42 @@
 						</button>
 					</Tooltip>
 				{/if}
+			</div>
 
-				<Tooltip content={isMuted ? $i18n.t('Unmute') + ' (M)' : $i18n.t('Mute') + ' (M)'}>
-					<button
-						class={`px-3 py-2 rounded-full border transition flex items-center gap-2 ${muteButtonClasses}`}
-						type="button"
-						aria-label={muteButtonLabel}
-						on:click={handleMicToggle}
-					>
-						<MicSolid class="size-4" />
-						<div class="text-left leading-tight">
-							<div class="text-xs font-semibold">{muteButtonLabel}</div>
-							{#if isMuted}
-								<div class={`text-[11px] ${muteIndicatorClasses}`}>{muteIndicatorText}</div>
-							{/if}
-						</div>
-					</button>
-				</Tooltip>
-
+			<div>
 				<button
-					class="p-3 rounded-full bg-gray-50 dark:bg-gray-900"
+					type="button"
+					on:click={() => {
+						if (assistantSpeaking) {
+							stopAllAudio();
+						}
+					}}
+				>
+					<div class="line-clamp-1 text-sm font-medium">
+						{statusText}
+					</div>
+				</button>
+			</div>
+			<div>
+				<button
+					type="button"
+					class={`px-3 py-2 rounded-full border transition flex items-center gap-2 ${muteButtonClasses}`}
+					on:click={handleMicToggle}
+					aria-label={muteButtonLabel}
+				>
+					<MicSolid class="size-4" />
+					<div class="text-left leading-tight">
+						<div class="text-xs font-semibold">{muteButtonLabel}</div>
+						{#if isMuted}
+							<div class={`text-[11px] ${muteIndicatorClasses}`}>{muteIndicatorText}</div>
+						{/if}
+					</div>
+				</button>
+			</div>
+
+			<div>
+				<button
+					class=" p-3 rounded-full bg-gray-50 dark:bg-gray-900"
 					on:click={async () => {
 						await stopAudioStream();
 						await stopVideoStream();

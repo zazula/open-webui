@@ -1894,13 +1894,15 @@
 
 					// Emit chat event for TTS (only when call overlay is active)
 					if ($showCallOverlay) {
+						const streamingPlan = planVoiceProtocolContent(
+							message.content,
+							$settings?.responseOutputChannel ?? 'both'
+						);
 						dispatchMessageSpeechChunk(
 							message,
 							message.id,
 							getReadySpeechChunk(
-								message.responseChannelPlan.voiceText ??
-									message.responseChannelPlan.displayText ??
-									message.content,
+								streamingPlan.voiceText ?? streamingPlan.displayText ?? '',
 								message,
 								$config?.audio?.tts?.split_on ?? 'punctuation'
 							)
