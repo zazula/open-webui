@@ -17,6 +17,7 @@
 		stream_response: null, // Set stream responses for this model individually
 		stream_delta_chunk_size: null, // Set the chunk size for streaming responses
 		message_handling_style: null,
+		reasoning_replay_format: null,
 		function_calling: null,
 		reasoning_tags: null,
 		seed: null,
@@ -61,6 +62,14 @@
 		{ value: 'llama_cpp', label: 'llama.cpp' },
 		{ value: 'minimax', label: 'MiniMax' },
 		{ value: 'zai_glm', label: 'Z.AI GLM' }
+	];
+
+	const REASONING_REPLAY_FORMAT_OPTIONS = [
+		{ value: null, label: 'Default' },
+		{ value: 'auto', label: 'Auto' },
+		{ value: 'think_tags', label: 'Think Tags' },
+		{ value: 'reasoning_content', label: 'Reasoning Content' },
+		{ value: 'omit', label: 'Omit' }
 	];
 </script>
 
@@ -177,6 +186,35 @@
 						bind:value={params.message_handling_style}
 					>
 						{#each MESSAGE_HANDLING_STYLE_OPTIONS as option}
+							<option value={option.value}>
+								{$i18n.t(option.label)}
+							</option>
+						{/each}
+					</select>
+				</div>
+			</div>
+		</Tooltip>
+	</div>
+
+	<div>
+		<Tooltip
+			content={$i18n.t(
+				'Controls how previously generated reasoning is sent back to the model on continuation and tool turns. Use this when an aliased model needs a fixed reasoning replay format regardless of its name.'
+			)}
+			placement="top-start"
+			className="inline-tooltip"
+		>
+			<div class="py-0.5 flex w-full justify-between items-center gap-3">
+				<div class="self-center text-xs">
+					{$i18n.t('Reasoning Replay Format')}
+				</div>
+
+				<div class="shrink-0">
+					<select
+						class="bg-transparent text-xs outline-hidden text-right"
+						bind:value={params.reasoning_replay_format}
+					>
+						{#each REASONING_REPLAY_FORMAT_OPTIONS as option}
 							<option value={option.value}>
 								{$i18n.t(option.label)}
 							</option>

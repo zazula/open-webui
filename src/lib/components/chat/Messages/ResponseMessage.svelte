@@ -74,6 +74,16 @@
 		id: string;
 		model: string;
 		content: VoiceProtocolContent;
+		output?: {
+			type?: string;
+			status?: string;
+			duration?: number;
+			name?: string;
+			call_id?: string;
+			arguments?: unknown;
+			content?: { type?: string; text?: string }[];
+			summary?: { type?: string; text?: string }[];
+		}[];
 		files?: { type: string; url: string }[];
 		timestamp: number;
 		role: string;
@@ -125,6 +135,9 @@
 	export let history;
 	export let messageId;
 	export let selectedModels = [];
+
+	const LARGE_MESSAGE_RENDER_THRESHOLD = 50_000;
+	const LARGE_MESSAGE_PREVIEW_LENGTH = 1_200;
 
 	let message: MessageType = structuredClone(history.messages[messageId]);
 	$: if (history.messages) {
@@ -197,6 +210,11 @@
 	let displayContent = '';
 	let speechContent = '';
 	let copyableContent = '';
+	let largeMessageRenderKey = '';
+	let largeMessageExpanded = false;
+	let deferLargeMessageRender = false;
+	let largeMessagePreview = '';
+	let isVoiceOnlyMessage = false;
 
 	let showRateComment = false;
 
@@ -268,6 +286,25 @@
 		message?.content,
 		$settings?.responseOutputChannel ?? 'both'
 	);
+	$: isVoiceOnlyMessage = Boolean(message?.done && !displayContent && channelPlan.voiceText);
+	$: {
+		const renderKey = `${message?.id ?? ''}:${message?.done ? 'done' : 'streaming'}:${
+			displayContent?.length ?? 0
+		}`;
+		if (renderKey !== largeMessageRenderKey) {
+			largeMessageRenderKey = renderKey;
+			largeMessageExpanded = false;
+		}
+	}
+	$: deferLargeMessageRender =
+		Boolean(message?.done) &&
+		!edit &&
+		!largeMessageExpanded &&
+		(displayContent?.length ?? 0) > LARGE_MESSAGE_RENDER_THRESHOLD;
+	$: {
+		const previewSource = (copyableContent || removeAllDetails(displayContent || '') || '').trim();
+		largeMessagePreview = previewSource.slice(0, LARGE_MESSAGE_PREVIEW_LENGTH).trimEnd();
+	}
 
 	const copyToClipboard = async (text) => {
 		text = removeAllDetails(text);
@@ -906,8 +943,54 @@
 							class="w-full flex flex-col relative {edit ? 'hidden' : ''}"
 							id="response-content-container"
 						>
-							{#if displayContent === '' && !message.done && !message.error && !hasVisibleStatus}
+							{#if displayContent === '' && !message.error && !isVoiceOnlyMessage && !hasVisibleStatus && !message.done}
 								<Skeleton />
+							{:else if deferLargeMessageRender}
+								<div
+									class="w-full rounded-2xl border border-gray-200 bg-gray-50 p-4 text-sm text-gray-700 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-300"
+								>
+									<div class="flex flex-wrap items-center justify-between gap-3">
+										<div class="font-medium text-gray-900 dark:text-gray-100">
+											{$i18n.t('Large response collapsed for performance')}
+										</div>
+										<div class="text-xs text-gray-500 dark:text-gray-400">
+											{new Intl.NumberFormat().format(displayContent.length)}
+											{$i18n.t('characters')}
+										</div>
+									</div>
+
+									<p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+										{$i18n.t(
+											'Render the full message only when you need it. This keeps long chats responsive.'
+										)}
+									</p>
+
+									{#if largeMessagePreview}
+										<pre
+											class="mt-3 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-white p-3 text-xs leading-5 text-gray-600 dark:bg-gray-950 dark:text-gray-300">{largeMessagePreview}{displayContent.length >
+											LARGE_MESSAGE_PREVIEW_LENGTH
+												? '\n…'
+												: ''}</pre>
+									{/if}
+
+									<div class="mt-3 flex items-center gap-2">
+										<button
+											type="button"
+											class="rounded-full bg-gray-900 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-gray-800 dark:bg-white dark:text-gray-900 dark:hover:bg-gray-200"
+											on:click={() => {
+												largeMessageExpanded = true;
+											}}
+										>
+											{$i18n.t('Render full response')}
+										</button>
+									</div>
+								</div>
+							{:else if isVoiceOnlyMessage}
+								<div
+									class="rounded-2xl border border-dashed border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-600 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-300"
+								>
+									{$i18n.t('Voice-only response ready. Use Read Aloud to play it.')}
+								</div>
 							{:else if displayContent && message.error !== true}
 								<!-- always show message contents even if there's an error -->
 								<!-- unless message.error === true which is legacy error handling, where the error message is stored in message.content -->

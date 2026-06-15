@@ -271,15 +271,23 @@
 
 	// Helper: is a "special" full-screen panel active?
 	$: specialPanel = $showCallOverlay || $showArtifacts || $showEmbeds;
+	$: drawerThemeClass = $showArtifacts ? 'min-h-[100dvh] !bg-white dark:!bg-black' : 'min-h-[100dvh] !bg-white dark:!bg-gray-850';
+	$: paneThemeClass = $showArtifacts ? 'z-10 bg-white dark:bg-black' : 'z-10 bg-white dark:bg-gray-850';
+	$: controlsContainerThemeClass =
+		specialPanel && !$showCallOverlay
+			? $showArtifacts
+				? 'bg-white dark:bg-black'
+				: ''
+			: 'bg-white dark:shadow-lg dark:bg-gray-850';
 </script>
 
 {#if !largeScreen}
-	{#if $showControls}
-		<Drawer
-			show={$showControls}
-			onClose={() => showControls.set(false)}
-			className="min-h-[100dvh] !bg-white dark:!bg-gray-850"
-		>
+		{#if $showControls}
+			<Drawer
+				show={$showControls}
+				onClose={() => showControls.set(false)}
+				className={drawerThemeClass}
+			>
 			<div class="h-[100dvh] flex flex-col">
 				{#if $showCallOverlay}
 					<div
@@ -398,8 +406,8 @@
 		</PaneResizer>
 	{/if}
 
-	<Pane
-		bind:pane
+		<Pane
+			bind:pane
 		defaultSize={0}
 		onResize={(size) => {
 			if ($showControls && pane.isExpanded()) {
@@ -412,23 +420,21 @@
 				}
 			}
 		}}
-		onCollapse={() => {
-			if (paneReady) showControls.set(false);
-		}}
-		collapsible={true}
-		class="z-10 bg-white dark:bg-gray-850"
-	>
-		{#if $showControls}
-			<div class="flex max-h-full min-h-full">
-				<div
-					class="w-full {specialPanel && !$showCallOverlay
-						? ' '
-						: 'bg-white dark:shadow-lg dark:bg-gray-850'} z-40 pointer-events-auto {activeTab ===
-					'files'
-						? ''
-						: 'overflow-y-auto'} scrollbar-hidden"
-					id="controls-container"
-				>
+			onCollapse={() => {
+				if (paneReady) showControls.set(false);
+			}}
+			collapsible={true}
+			class={paneThemeClass}
+		>
+			{#if $showControls}
+				<div class="flex max-h-full min-h-full">
+					<div
+						class="w-full {controlsContainerThemeClass} z-40 pointer-events-auto {activeTab ===
+						'files'
+							? ''
+							: 'overflow-y-auto'} scrollbar-hidden"
+						id="controls-container"
+					>
 					{#if $showCallOverlay}
 						<div class="w-full h-full flex justify-center">
 							<CallOverlay

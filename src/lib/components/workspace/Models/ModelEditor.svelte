@@ -80,7 +80,9 @@
 			profile_image_url: `${WEBUI_BASE_URL}/static/favicon.png`,
 			description: '',
 			suggestion_prompts: null,
-			tags: []
+			tags: [],
+			message_handling_style: 'auto',
+			reasoning_replay_format: 'auto'
 		},
 		params: {
 			system: ''
@@ -144,6 +146,28 @@
 			info.meta.description = info.meta.description.trim() === '' ? null : info.meta.description;
 		} else {
 			info.meta.description = null;
+		}
+
+		info.meta.message_handling_style =
+			typeof info?.meta?.message_handling_style === 'string' &&
+			info.meta.message_handling_style.trim() !== '' &&
+			info.meta.message_handling_style !== 'auto'
+				? info.meta.message_handling_style
+				: null;
+
+		info.meta.reasoning_replay_format =
+			typeof info?.meta?.reasoning_replay_format === 'string' &&
+			info.meta.reasoning_replay_format.trim() !== '' &&
+			info.meta.reasoning_replay_format !== 'auto'
+				? info.meta.reasoning_replay_format
+				: null;
+
+		if (info.meta.message_handling_style === null) {
+			delete info.meta.message_handling_style;
+		}
+
+		if (info.meta.reasoning_replay_format === null) {
+			delete info.meta.reasoning_replay_format;
 		}
 
 		if (knowledge.length > 0) {
@@ -347,6 +371,9 @@
 					)
 				)
 			};
+
+			info.meta.message_handling_style = info?.meta?.message_handling_style ?? 'auto';
+			info.meta.reasoning_replay_format = info?.meta?.reasoning_replay_format ?? 'auto';
 
 			console.log(model);
 		}
@@ -700,6 +727,36 @@
 										rows={4}
 										bind:value={system}
 									/>
+								</div>
+							</div>
+
+							<div class="my-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+								<div>
+									<div class="text-xs font-medium mb-2">Message Handling Style</div>
+									<select
+										class="w-full rounded-lg bg-transparent text-sm px-3 py-2 outline-hidden border border-gray-100 dark:border-gray-850"
+										bind:value={info.meta.message_handling_style}
+									>
+										<option value="auto">Auto</option>
+										<option value="generic">Generic</option>
+										<option value="ollama">Ollama</option>
+										<option value="llama_cpp">llama.cpp</option>
+										<option value="minimax">MiniMax</option>
+										<option value="zai_glm">Z.ai GLM</option>
+									</select>
+								</div>
+
+								<div>
+									<div class="text-xs font-medium mb-2">Reasoning Replay Format</div>
+									<select
+										class="w-full rounded-lg bg-transparent text-sm px-3 py-2 outline-hidden border border-gray-100 dark:border-gray-850"
+										bind:value={info.meta.reasoning_replay_format}
+									>
+										<option value="auto">Auto</option>
+										<option value="think_tags">Think Tags</option>
+										<option value="reasoning_content">Reasoning Content</option>
+										<option value="omit">Omit</option>
+									</select>
 								</div>
 							</div>
 

@@ -106,13 +106,15 @@
 	let supportsBrowserStt = false;
 	let useWebStt = false;
 	let autoMuteOnSilence = true;
+	$: settingsSttEngine = $settings?.audio?.stt?.engine ?? '';
+	$: configSttEngine = $config?.audio?.stt?.engine ?? '';
+	$: effectiveSttEngine = configSttEngine === 'web' ? 'web' : settingsSttEngine || configSttEngine;
 
 	$: supportsBrowserStt =
 		typeof window !== 'undefined' &&
 		('SpeechRecognition' in window || 'webkitSpeechRecognition' in window);
 	$: useWebStt =
-		supportsBrowserStt && !$isApp && (($settings?.audio?.stt?.engine ?? '') === 'web' ||
-			($settings?.audio?.stt?.engine ?? '') === '');
+		supportsBrowserStt && !$isApp && (effectiveSttEngine === 'web' || effectiveSttEngine === '');
 	$: autoMuteOnSilence = $settings?.speechAutoMute ?? true;
 
 	// Function to calculate the RMS level from time domain data

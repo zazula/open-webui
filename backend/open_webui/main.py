@@ -1739,12 +1739,18 @@ async def chat_completion(
 
         if model_info_params.get('message_handling_style') is not None:
             message_handling_style = model_info_params.get('message_handling_style')
+        elif model_info_meta.get('message_handling_style') is not None:
+            message_handling_style = model_info_meta.get('message_handling_style')
 
         if model_info_params.get('reasoning_tags') is not None:
             reasoning_tags = model_info_params.get('reasoning_tags')
+        elif model_info_meta.get('reasoning_tags') is not None:
+            reasoning_tags = model_info_meta.get('reasoning_tags')
 
         if model_info_params.get('reasoning_replay_format') is not None:
             reasoning_replay_format = model_info_params.get('reasoning_replay_format')
+        elif model_info_meta.get('reasoning_replay_format') is not None:
+            reasoning_replay_format = model_info_meta.get('reasoning_replay_format')
 
         if message_handling_style is not None:
             model = {**model, 'message_handling_style': message_handling_style}
