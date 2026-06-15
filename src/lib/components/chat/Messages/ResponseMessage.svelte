@@ -64,11 +64,16 @@
 	import StatusHistory from './ResponseMessage/StatusHistory.svelte';
 	import FullHeightIframe from '$lib/components/common/FullHeightIframe.svelte';
 	import OutputEditView from './OutputEditView.svelte';
+	import {
+		getCopyableVoiceProtocolText,
+		planVoiceProtocolContent,
+		type VoiceProtocolContent
+	} from '$lib/utils/voiceProtocol';
 
 	interface MessageType {
 		id: string;
 		model: string;
-		content: string;
+		content: VoiceProtocolContent;
 		files?: { type: string; url: string }[];
 		timestamp: number;
 		role: string;
@@ -188,8 +193,20 @@
 
 	let loadingSpeech = false;
 	let speakAbort: AbortController | null = null;
+	let channelPlan = planVoiceProtocolContent(null);
+	let displayContent = '';
+	let speechContent = '';
+	let copyableContent = '';
 
 	let showRateComment = false;
+
+	$: channelPlan = planVoiceProtocolContent(message?.content, $settings?.responseOutputChannel ?? 'both');
+	$: displayContent = channelPlan.displayText ?? '';
+	$: speechContent = channelPlan.voiceText ?? channelPlan.displayText ?? '';
+	$: copyableContent = getCopyableVoiceProtocolText(
+		message?.content,
+		$settings?.responseOutputChannel ?? 'both'
+	);
 
 	const copyToClipboard = async (text) => {
 		text = removeAllDetails(text);
@@ -226,7 +243,7 @@
 			: $config?.audio?.tts?.voice);
 
 	const speak = async () => {
-		if (!(message?.content ?? '').trim().length) {
+		if (!speechContent.trim().length) {
 			toast.info($i18n.t('No content to speak'));
 			return;
 		}
@@ -236,7 +253,7 @@
 		const { signal } = speakAbort;
 
 		speaking = true;
-		const content = removeAllDetails(message.content);
+		const content = removeAllDetails(speechContent);
 
 		if ($config.audio.tts.engine === '') {
 			let voices = [];
@@ -389,7 +406,9 @@
 			editedOutput = structuredClone(message.output);
 		} else {
 			// Legacy text edit: use the textarea
-			editedContent = preprocessForEditing(message.content);
+			editedContent = preprocessForEditing(
+				typeof message.content === 'string' ? message.content : displayContent
+			);
 		}
 
 		await tick();
@@ -536,7 +555,7 @@
 		if (!details) {
 			showRateComment = true;
 
-			if (!updatedMessage.annotation?.tags && (message?.content ?? '') !== '') {
+			if (!updatedMessage.annotation?.tags && copyableContent !== '') {
 				// attempt to generate tags
 				const tags = await generateTags(localStorage.token, message.model, messages, chatId).catch(
 					(error) => {
@@ -707,7 +726,7 @@
 								{#each message.files.filter((f) => ['image', 'file'].includes(f.type)) as file}
 									<div>
 										{#if file.type === 'image' || (file?.content_type ?? '').startsWith('image/')}
-											<Image src={file.url} alt={message.content} />
+											<Image src={file.url} alt={displayContent || ''} />
 										{:else}
 											<FileItem
 												item={file}
@@ -826,14 +845,14 @@
 							class="w-full flex flex-col relative {edit ? 'hidden' : ''}"
 							id="response-content-container"
 						>
-							{#if message.content === '' && !message.done && !message.error && !hasVisibleStatus}
+							{#if displayContent === '' && !message.done && !message.error && !hasVisibleStatus}
 								<Skeleton />
-							{:else if message.content && message.error !== true}
+							{:else if displayContent && message.error !== true}
 								<!-- always show message contents even if there's an error -->
 								<!-- unless message.error === true which is legacy error handling, where the error message is stored in message.content -->
 								<ContentRenderer
 									id={`${chatId}-${message.id}`}
-									content={message.content}
+									content={displayContent}
 									sources={message.sources}
 									floatingButtons={message?.done &&
 										!readOnly &&
@@ -860,9 +879,23 @@
 										setInputText(text);
 									}}
 									onSave={({ raw, oldContent, newContent }) => {
-										history.messages[message.id].content = history.messages[
-											message.id
-										].content.replace(raw, raw.replace(oldContent, newContent));
+										const currentContent = history.messages[message.id].content;
+										if (typeof currentContent === 'string') {
+											history.messages[message.id].content = currentContent.replace(
+												raw,
+												raw.replace(oldContent, newContent)
+											);
+										} else {
+											const nextDisplayContent = displayContent.replace(
+												raw,
+												raw.replace(oldContent, newContent)
+											);
+											history.messages[message.id].content = {
+												...(currentContent ?? {}),
+												display: nextDisplayContent,
+												voice: currentContent?.voice ?? nextDisplayContent
+											};
+										}
 
 										updateChat();
 									}}
@@ -870,7 +903,7 @@
 							{/if}
 
 							{#if message?.error}
-								<Error content={message?.error?.content ?? message.content} />
+								<Error content={message?.error?.content ?? displayContent} />
 							{/if}
 
 							{#if (message?.sources || message?.citations) && (model?.info?.meta?.capabilities?.citations ?? true)}
@@ -1033,7 +1066,7 @@
 											? 'visible'
 											: 'invisible group-hover:visible'} p-1.5 hover:bg-black/5 dark:hover:bg-white/5 rounded-lg dark:hover:text-white hover:text-black transition copy-response-button"
 										on:click={() => {
-											copyToClipboard(message.content);
+											copyToClipboard(copyableContent);
 										}}
 									>
 										<svg
@@ -1066,7 +1099,7 @@
 												if (!loadingSpeech) {
 													if (speaking) {
 														stopAudio();
-													} else {
+													} else if (speechContent) {
 														speak();
 													}
 												}

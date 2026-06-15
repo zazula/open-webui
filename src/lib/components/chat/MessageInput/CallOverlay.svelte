@@ -12,6 +12,7 @@
 
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import VideoInputMenu from './CallOverlay/VideoInputMenu.svelte';
+	import MicSolid from '$lib/components/icons/MicSolid.svelte';
 	import { KokoroWorker } from '$lib/workers/KokoroWorker';
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
 
@@ -32,7 +33,32 @@
 	let confirmed = false;
 	let interrupted = false;
 	let assistantSpeaking = false;
-	let muted = false;
+	let micManualMuted = false;
+	let micAutoMuted = false;
+
+	const isMicCaptureMuted = () => micManualMuted || micAutoMuted;
+
+	$: isMuted = micManualMuted || micAutoMuted;
+	$: statusText = (() => {
+		if (loading) {
+			return $i18n.t('Thinking...');
+		}
+		if (isMuted) {
+			return micAutoMuted ? $i18n.t('Microphone auto-muted') : $i18n.t('Microphone muted');
+		}
+		if (assistantSpeaking) {
+			return $i18n.t('Tap to interrupt');
+		}
+		return $i18n.t('Listening...');
+	})();
+	$: muteButtonLabel = isMuted ? $i18n.t('Unmute microphone') : $i18n.t('Mute microphone');
+	$: muteIndicatorText = micAutoMuted ? $i18n.t('Auto-muted') : $i18n.t('Muted');
+	$: muteButtonClasses = isMuted
+		? 'bg-red-600 text-white border-red-600 ring-2 ring-red-200/80 dark:ring-red-900/50 hover:bg-red-500'
+		: 'bg-gray-200 text-gray-900 dark:bg-gray-800 dark:text-white border-gray-300 dark:border-gray-700 hover:bg-gray-300 dark:hover:bg-gray-700';
+	$: muteIndicatorClasses = isMuted
+		? 'text-red-100/90 dark:text-red-100/90'
+		: 'text-gray-500 dark:text-gray-400';
 
 	let emoji = null;
 	let camera = false;
@@ -153,6 +179,8 @@
 
 	const MIN_DECIBELS = -55;
 	const VISUALIZER_BUFFER_LENGTH = 300;
+	const SPEECH_RMS_THRESHOLD = 0.03;
+	const SILENCE_TIMEOUT_MS = 2000;
 
 	const transcribeHandler = async (audioBlob) => {
 		// Create a blob from the audio chunks
@@ -193,7 +221,7 @@
 			audioChunks = [];
 			mediaRecorder = false;
 
-			if (_continue) {
+			if (_continue && !isMicCaptureMuted()) {
 				startRecording();
 			}
 
@@ -286,6 +314,18 @@
 		audioStream = null;
 	};
 
+	const pauseMicCapture = async () => {
+		try {
+			if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+				mediaRecorder.stop();
+			} else {
+				mediaRecorder = false;
+			}
+		} catch (error) {
+			console.log('Error pausing mic capture:', error);
+		}
+	};
+
 	// Function to calculate the RMS level from time domain data
 	const calculateRMS = (data: Uint8Array) => {
 		let sumSquares = 0;
@@ -320,7 +360,7 @@
 					return;
 				}
 
-				if (muted || (assistantSpeaking && !($settings?.voiceInterruption ?? false))) {
+				if (isMicCaptureMuted() || (assistantSpeaking && !($settings?.voiceInterruption ?? false))) {
 					// Suppress mic input when muted or when assistant is speaking without interruption enabled
 					analyser.maxDecibels = 0;
 					analyser.minDecibels = -1;
@@ -335,12 +375,11 @@
 				// Calculate RMS level from time domain data
 				rmsLevel = calculateRMS(timeDomainData);
 
-				if (muted || (assistantSpeaking && !($settings?.voiceInterruption ?? false))) {
+				if (isMicCaptureMuted() || (assistantSpeaking && !($settings?.voiceInterruption ?? false))) {
 					rmsLevel = 0;
 				}
 
-				// Check if initial speech/noise has started
-				const hasSound = domainData.some((value) => value > 0);
+				const hasSound = rmsLevel >= SPEECH_RMS_THRESHOLD;
 				if (hasSound) {
 					// BIG RED TEXT
 					console.log('%c%s', 'color: red; font-size: 20px;', '🔊 Sound detected');
@@ -358,8 +397,10 @@
 
 				// Start silence detection only after initial speech/noise has been detected
 				if (hasStartedSpeaking) {
-					if (Date.now() - lastSoundTime > 2000) {
+					if (Date.now() - lastSoundTime > SILENCE_TIMEOUT_MS) {
 						confirmed = true;
+						micAutoMuted = true;
+						micManualMuted = false;
 
 						if (mediaRecorder) {
 							console.log('%c%s', 'color: red; font-size: 20px;', '🔇 Silence detected');
@@ -604,6 +645,7 @@
 			assistantSpeaking = true;
 			// Start monitoring and playing audio for the message ID
 			monitorAndPlayAudio(id, audioAbortController.signal);
+			await applyAutoMute();
 		}
 	};
 
@@ -641,9 +683,23 @@
 		chatStreaming = false;
 	};
 
-	const toggleMute = () => {
-		muted = !muted;
-		if (muted && hasStartedSpeaking) {
+	const applyAutoMute = async () => {
+		micAutoMuted = true;
+		micManualMuted = false;
+	};
+
+	const handleMicToggle = async () => {
+		if (isMicCaptureMuted()) {
+			micManualMuted = false;
+			micAutoMuted = false;
+			await startRecording();
+		} else {
+			micManualMuted = true;
+			micAutoMuted = false;
+			await pauseMicCapture();
+		}
+
+		if (isMicCaptureMuted() && hasStartedSpeaking) {
 			// Abort the ongoing recording so it doesn't accidentally send a partial sentence
 			hasStartedSpeaking = false;
 			confirmed = false;
@@ -653,19 +709,6 @@
 			}
 		}
 	};
-
-	let wasAssistantSpeaking = false;
-	$: {
-		if (assistantSpeaking && !wasAssistantSpeaking) {
-			wasAssistantSpeaking = true;
-		} else if (!assistantSpeaking && wasAssistantSpeaking) {
-			wasAssistantSpeaking = false;
-			// Auto unmute when AI finishes speaking
-			if (muted) {
-				muted = false;
-			}
-		}
-	}
 
 	const handleKeydown = (e: KeyboardEvent) => {
 		// Only handle M key when not typing in an input/textarea
@@ -677,7 +720,7 @@
 				!target.isContentEditable
 			) {
 				e.preventDefault();
-				toggleMute();
+				void handleMicToggle();
 			}
 		}
 	};
@@ -962,8 +1005,8 @@
 				<div class="line-clamp-1 text-sm font-medium">
 					{#if loading}
 						{$i18n.t('Thinking...')}
-					{:else if muted}
-						{$i18n.t('Muted')}
+					{:else if isMuted}
+						{statusText}
 					{:else if assistantSpeaking}
 						{$i18n.t('Tap to interrupt')}
 					{:else}
@@ -1032,57 +1075,20 @@
 					</Tooltip>
 				{/if}
 
-				<Tooltip content={muted ? $i18n.t('Unmute') + ' (M)' : $i18n.t('Mute') + ' (M)'}>
+				<Tooltip content={isMuted ? $i18n.t('Unmute') + ' (M)' : $i18n.t('Mute') + ' (M)'}>
 					<button
-						class="p-3 rounded-full transition-colors duration-200 {muted
-							? 'bg-red-500 text-white'
-							: 'bg-gray-50 dark:bg-gray-900'}"
+						class={`px-3 py-2 rounded-full border transition flex items-center gap-2 ${muteButtonClasses}`}
 						type="button"
-						aria-label={muted ? $i18n.t('Unmute') : $i18n.t('Mute')}
-						on:click={toggleMute}
+						aria-label={muteButtonLabel}
+						on:click={handleMicToggle}
 					>
-						{#if muted}
-							<!-- Mic Off icon -->
-							<svg
-								xmlns="http://www.w3.org/2000/svg"
-								fill="none"
-								viewBox="0 0 24 24"
-								stroke-width="1.5"
-								stroke="currentColor"
-								class="size-5"
-							>
-								<path
-									stroke-linecap="round"
-									stroke-linejoin="round"
-									d="M12 18.75a6 6 0 0 0 6-6v-1.5m-6 7.5a6 6 0 0 1-6-6v-1.5m6 7.5v3.75m-3.75 0h7.5M12 15.75a3 3 0 0 1-3-3V4.5a3 3 0 1 1 6 0v8.25a3 3 0 0 1-3 3Z"
-								/>
-								<line
-									x1="3"
-									y1="3"
-									x2="21"
-									y2="21"
-									stroke="currentColor"
-									stroke-width="1.5"
-									stroke-linecap="round"
-								/>
-							</svg>
-						{:else}
-							<!-- Mic On icon -->
-							<svg
-								xmlns="http://www.w3.org/2000/svg"
-								fill="none"
-								viewBox="0 0 24 24"
-								stroke-width="1.5"
-								stroke="currentColor"
-								class="size-5"
-							>
-								<path
-									stroke-linecap="round"
-									stroke-linejoin="round"
-									d="M12 18.75a6 6 0 0 0 6-6v-1.5m-6 7.5a6 6 0 0 1-6-6v-1.5m6 7.5v3.75m-3.75 0h7.5M12 15.75a3 3 0 0 1-3-3V4.5a3 3 0 1 1 6 0v8.25a3 3 0 0 1-3 3Z"
-								/>
-							</svg>
-						{/if}
+						<MicSolid class="size-4" />
+						<div class="text-left leading-tight">
+							<div class="text-xs font-semibold">{muteButtonLabel}</div>
+							{#if isMuted}
+								<div class={`text-[11px] ${muteIndicatorClasses}`}>{muteIndicatorText}</div>
+							{/if}
+						</div>
 					</button>
 				</Tooltip>
 

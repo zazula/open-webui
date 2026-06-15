@@ -68,6 +68,7 @@
 		displayFileHandler
 	} from '$lib/utils';
 	import { AudioQueue } from '$lib/utils/audio';
+	import { planVoiceProtocolContent } from '$lib/utils/voiceProtocol';
 
 	import {
 		archiveChatById,
@@ -1754,12 +1755,113 @@
 		}
 	};
 
+	const normalizeOutputItems = (output, markCompleted = false) => {
+		if (!Array.isArray(output)) {
+			return output;
+		}
+
+		return output.map((item) => {
+			if (!item || typeof item !== 'object') {
+				return item;
+			}
+
+			if (markCompleted && item.status === 'in_progress') {
+				return {
+					...item,
+					status: 'completed'
+				};
+			}
+
+			return item;
+		});
+	};
+
+	const getReadySpeechChunk = (
+		content: unknown,
+		message,
+		splitOn = 'punctuation',
+		isFinal = false
+	) => {
+		const fallbackChunkLength = splitOn === 'paragraphs' ? 120 : 10;
+		const text =
+			typeof content === 'string' ? removeAllDetails(content).trim() : removeAllDetails('').trim();
+		if (!text) {
+			return '';
+		}
+
+		if (typeof message.ttsOffset !== 'number' || Number.isNaN(message.ttsOffset)) {
+			message.ttsOffset = 0;
+		}
+
+		if (message.ttsOffset >= text.length) {
+			return '';
+		}
+
+		const start = message.ttsOffset;
+		const findBoundary = () => {
+			for (let idx = start; idx < text.length; idx += 1) {
+				const ch = text[idx];
+				if (splitOn === 'paragraphs' && ch === '\n') {
+					return idx + 1;
+				}
+				if (
+					splitOn === 'punctuation' &&
+					(ch === '.' || ch === '!' || ch === '?' || ch === '…' || ch === '\n')
+				) {
+					return idx + 1;
+				}
+			}
+			return -1;
+		};
+
+		const boundaryIndex = findBoundary();
+		let nextOffset = text.length;
+		let chunk = '';
+
+		if (boundaryIndex !== -1) {
+			chunk = text.slice(start, boundaryIndex);
+			nextOffset = boundaryIndex;
+		} else {
+			const desiredOffset = Math.min(text.length, start + fallbackChunkLength);
+			nextOffset = desiredOffset;
+
+			if (!isFinal && desiredOffset < text.length) {
+				const boundaryFallback = text.lastIndexOf(' ', desiredOffset);
+				if (boundaryFallback > start) {
+					nextOffset = boundaryFallback + 1;
+				}
+			}
+
+			chunk = text.slice(start, nextOffset);
+		}
+
+		const safeChunk = chunk.trim();
+		message.ttsOffset = nextOffset;
+		return safeChunk;
+	};
+
+	const dispatchMessageSpeechChunk = (message, id, chunk) => {
+		if (!chunk || chunk === message.lastSpeechChunk) {
+			return;
+		}
+
+		message.lastSpeechChunk = chunk;
+		eventTarget.dispatchEvent(
+			new CustomEvent('chat', {
+				detail: {
+					id,
+					content: chunk
+				}
+			})
+		);
+	};
+
 	const chatCompletionEventHandler = async (data, message, chatId) => {
 		const { id, done, choices, content, output, sources, selected_model_id, error, usage } = data;
 
 		// Store raw OR-aligned output items from backend
 		if (output) {
-			message.output = output;
+			message.output = normalizeOutputItems(output, done === true);
 		}
 
 		if (error) {
@@ -1781,6 +1883,10 @@
 					console.log('Empty response');
 				} else {
 					message.content += value;
+					message.responseChannelPlan = planVoiceProtocolContent(
+						message.content,
+						$settings?.responseOutputChannel ?? 'both'
+					);
 
 					if (navigator.vibrate && ($settings?.hapticFeedback ?? false)) {
 						navigator.vibrate(5);
@@ -1788,27 +1894,17 @@
 
 					// Emit chat event for TTS (only when call overlay is active)
 					if ($showCallOverlay) {
-						const messageContentParts = getMessageContentParts(
-							removeAllDetails(message.content),
-							$config?.audio?.tts?.split_on ?? 'punctuation'
+						dispatchMessageSpeechChunk(
+							message,
+							message.id,
+							getReadySpeechChunk(
+								message.responseChannelPlan.voiceText ??
+									message.responseChannelPlan.displayText ??
+									message.content,
+								message,
+								$config?.audio?.tts?.split_on ?? 'punctuation'
+							)
 						);
-						messageContentParts.pop();
-
-						// dispatch only last sentence and make sure it hasn't been dispatched before
-						if (
-							messageContentParts.length > 0 &&
-							messageContentParts[messageContentParts.length - 1] !== message.lastSentence
-						) {
-							message.lastSentence = messageContentParts[messageContentParts.length - 1];
-							eventTarget.dispatchEvent(
-								new CustomEvent('chat', {
-									detail: {
-										id: message.id,
-										content: messageContentParts[messageContentParts.length - 1]
-									}
-								})
-							);
-						}
 					}
 				}
 			}
@@ -1817,6 +1913,11 @@
 		if (content) {
 			// REALTIME_CHAT_SAVE is disabled
 			message.content = content;
+			const responseChannelPlan = planVoiceProtocolContent(
+				message.content,
+				$settings?.responseOutputChannel ?? 'both'
+			);
+			message.responseChannelPlan = responseChannelPlan;
 
 			if (navigator.vibrate && ($settings?.hapticFeedback ?? false)) {
 				navigator.vibrate(5);
@@ -1824,27 +1925,15 @@
 
 			// Emit chat event for TTS (only when call overlay is active)
 			if ($showCallOverlay) {
-				const messageContentParts = getMessageContentParts(
-					removeAllDetails(message.content),
-					$config?.audio?.tts?.split_on ?? 'punctuation'
+				dispatchMessageSpeechChunk(
+					message,
+					message.id,
+					getReadySpeechChunk(
+						responseChannelPlan.voiceText ?? responseChannelPlan.displayText ?? message.content,
+						message,
+						$config?.audio?.tts?.split_on ?? 'punctuation'
+					)
 				);
-				messageContentParts.pop();
-
-				// dispatch only last sentence and make sure it hasn't been dispatched before
-				if (
-					messageContentParts.length > 0 &&
-					messageContentParts[messageContentParts.length - 1] !== message.lastSentence
-				) {
-					message.lastSentence = messageContentParts[messageContentParts.length - 1];
-					eventTarget.dispatchEvent(
-						new CustomEvent('chat', {
-							detail: {
-								id: message.id,
-								content: messageContentParts[messageContentParts.length - 1]
-							}
-						})
-					);
-				}
 			}
 		}
 
@@ -1861,36 +1950,43 @@
 
 		if (done) {
 			message.done = true;
+			if (message.output) {
+				message.output = normalizeOutputItems(message.output, true);
+			}
+			const responseChannelPlan = planVoiceProtocolContent(
+				message.content,
+				$settings?.responseOutputChannel ?? 'both'
+			);
+			message.responseChannelPlan = responseChannelPlan;
 
 			if ($settings.responseAutoCopy) {
-				copyToClipboard(message.content);
+				copyToClipboard(responseChannelPlan.displayText ?? responseChannelPlan.voiceText ?? '');
 			}
 
-			if ($settings.responseAutoPlayback && !$showCallOverlay) {
+			if ($settings.responseAutoPlayback && !$showCallOverlay && responseChannelPlan.voiceText) {
 				await tick();
 				document.getElementById(`speak-button-${message.id}`)?.click();
 			}
 
 			// Emit chat event for TTS (only when call overlay is active)
 			if ($showCallOverlay) {
-				let lastMessageContentPart =
-					getMessageContentParts(
-						removeAllDetails(message.content),
-						$config?.audio?.tts?.split_on ?? 'punctuation'
-					)?.at(-1) ?? '';
-				if (lastMessageContentPart) {
-					eventTarget.dispatchEvent(
-						new CustomEvent('chat', {
-							detail: { id: message.id, content: lastMessageContentPart }
-						})
-					);
+				let finalizedChunk = null;
+				while (
+					(finalizedChunk = getReadySpeechChunk(
+						responseChannelPlan.voiceText ?? responseChannelPlan.displayText ?? message.content,
+						message,
+						$config?.audio?.tts?.split_on ?? 'punctuation',
+						true
+					))
+				) {
+					dispatchMessageSpeechChunk(message, message.id, finalizedChunk);
 				}
 			}
 			eventTarget.dispatchEvent(
 				new CustomEvent('chat:finish', {
 					detail: {
 						id: message.id,
-						content: message.content
+						content: responseChannelPlan.displayText ?? responseChannelPlan.voiceText ?? ''
 					}
 				})
 			);

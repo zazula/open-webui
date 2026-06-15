@@ -2213,11 +2213,191 @@ def process_messages_with_output(
                 processed.extend(output_messages)
                 continue
 
+        if message.get('role') == 'assistant' and isinstance(message.get('content'), str):
+            legacy_output = _convert_rendered_assistant_content_to_output(message['content'])
+            if legacy_output:
+                output_messages = convert_output_to_messages(
+                    legacy_output,
+                    raw=True,
+                    reasoning_format=reasoning_format,
+                )
+                if output_messages:
+                    processed.extend(output_messages)
+                    continue
+
         # Strip 'output' field before adding (LLM shouldn't see it)
         clean_message = {k: v for k, v in message.items() if k != 'output'}
         processed.append(clean_message)
 
     return processed
+
+
+_DETAILS_BLOCK_RE = re.compile(
+    r'<details\s+type="(?P<detail_type>reasoning|tool_calls|code_interpreter)"(?P<attrs>[^>]*)>(?P<body>.*?)</details>',
+    re.IGNORECASE | re.DOTALL,
+)
+_DETAIL_ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
+_DETAILS_SUMMARY_RE = re.compile(r'<summary>.*?</summary>\s*', re.IGNORECASE | re.DOTALL)
+
+
+def _parse_details_attrs(raw_attrs: str) -> dict[str, str]:
+    if not raw_attrs:
+        return {}
+    return {
+        key: value
+        for key, value in _DETAIL_ATTR_RE.findall(raw_attrs)
+        if isinstance(key, str)
+    }
+
+
+def _decode_details_json_attr(value, default=None):
+    if value in (None, ''):
+        return default
+
+    decoded = html.unescape(value)
+    try:
+        return json.loads(decoded)
+    except Exception:
+        return decoded
+
+
+def _normalize_tool_output_text(value) -> str:
+    if value is None:
+        return ''
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _extract_reasoning_text_from_details(body: str) -> str:
+    text = _DETAILS_SUMMARY_RE.sub('', body or '', count=1)
+    text = html.unescape(text).strip()
+    if not text:
+        return ''
+
+    cleaned_lines = []
+    for line in text.splitlines():
+        normalized = re.sub(r'^\s*>\s?', '', line)
+        cleaned_lines.append(normalized)
+
+    return '\n'.join(cleaned_lines).strip()
+
+
+def _append_output_message_item(output: list[dict], text: str) -> None:
+    normalized = (text or '').strip()
+    if not normalized:
+        return
+
+    output.append(
+        {
+            'type': 'message',
+            'content': [
+                {
+                    'type': 'output_text',
+                    'text': normalized,
+                }
+            ],
+        }
+    )
+
+
+def _convert_rendered_assistant_content_to_output(content: str) -> Optional[list[dict]]:
+    if not isinstance(content, str) or '<details' not in content:
+        return None
+
+    output: list[dict] = []
+    cursor = 0
+    found_supported_details = False
+
+    for match in _DETAILS_BLOCK_RE.finditer(content):
+        detail_type = (match.group('detail_type') or '').lower()
+        if detail_type not in {'reasoning', 'tool_calls', 'code_interpreter'}:
+            continue
+
+        found_supported_details = True
+
+        prefix = content[cursor : match.start()]
+        _append_output_message_item(output, prefix)
+
+        attrs = _parse_details_attrs(match.group('attrs') or '')
+        body = match.group('body') or ''
+
+        if detail_type == 'reasoning':
+            reasoning_text = _extract_reasoning_text_from_details(body)
+            if reasoning_text:
+                reasoning_item = {
+                    'type': 'reasoning',
+                    'summary': [{'type': 'output_text', 'text': reasoning_text}],
+                    'start_tag': '<think>',
+                    'end_tag': '</think>',
+                    'status': (
+                        'completed'
+                        if attrs.get('done', '').lower() == 'true'
+                        else 'in_progress'
+                    ),
+                }
+                duration = attrs.get('duration')
+                if duration is not None:
+                    try:
+                        reasoning_item['duration'] = int(duration)
+                    except Exception:
+                        pass
+                output.append(reasoning_item)
+        elif detail_type == 'tool_calls':
+            call_id = attrs.get('id', '')
+            name = html.unescape(attrs.get('name', ''))
+            arguments = _decode_details_json_attr(attrs.get('arguments'), default='{}')
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments, ensure_ascii=False)
+
+            output.append(
+                {
+                    'type': 'function_call',
+                    'call_id': call_id,
+                    'name': name,
+                    'arguments': arguments,
+                }
+            )
+
+            if attrs.get('done', '').lower() == 'true' and 'result' in attrs:
+                result_value = _decode_details_json_attr(attrs.get('result'), default='')
+                files_value = _decode_details_json_attr(attrs.get('files'))
+                embeds_value = _decode_details_json_attr(attrs.get('embeds'))
+
+                tool_output = {
+                    'type': 'function_call_output',
+                    'call_id': call_id,
+                    'output': [
+                        {
+                            'type': 'input_text',
+                            'text': _normalize_tool_output_text(result_value),
+                        }
+                    ],
+                }
+
+                if files_value not in (None, '', [], {}):
+                    tool_output['files'] = files_value
+                if embeds_value not in (None, '', [], {}):
+                    tool_output['embeds'] = embeds_value
+
+                output.append(tool_output)
+        elif detail_type == 'code_interpreter':
+            code = _DETAILS_SUMMARY_RE.sub('', body, count=1).strip()
+            if code:
+                code_item = {
+                    'type': 'open_webui:code_interpreter',
+                    'code': html.unescape(code),
+                }
+                output_attr = attrs.get('output')
+                if output_attr not in (None, ''):
+                    code_item['output'] = _decode_details_json_attr(output_attr, default='')
+                output.append(code_item)
+
+        cursor = match.end()
+
+    _append_output_message_item(output, content[cursor:])
+
+    return output if found_supported_details and output else None
 
 
 SKILL_MENTION_RE = re.compile(r'<\$([^|>]+)\|?[^>]*>')

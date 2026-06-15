@@ -221,6 +221,7 @@ type Settings = {
 	speechAutoSend?: boolean;
 	speechAutoMute?: boolean;
 	responseAutoPlayback?: boolean;
+	responseOutputChannel?: 'both' | 'display' | 'voice';
 	audio?: AudioSettings;
 	showUsername?: boolean;
 	notificationEnabled?: boolean;
