@@ -320,6 +320,18 @@ async def check_model_access(
     if bypass_filter:
         return
 
+    if isinstance(model_info, dict):
+        if user.role == 'user':
+            user_group_ids = {group.id for group in await Groups.get_groups_by_member_id(user.id)}
+            access_grants = (
+                model_info.get('access_grants')
+                or model_info.get('info', {}).get('meta', {}).get('access_grants')
+                or []
+            )
+            if access_grants and not await has_access(user.id, 'read', access_grants, user_group_ids):
+                raise HTTPException(status_code=403, detail='Model not found')
+        return
+
     if model_info:
         if user.role == 'user':
             from open_webui.models.access_grants import AccessGrants

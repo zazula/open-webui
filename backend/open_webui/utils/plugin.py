@@ -187,6 +187,10 @@ def replace_imports(content):
     Replace the import paths in the content.
     """
     replacements = {
+        'from open_webui.apps.webui.models.': 'from open_webui.models.',
+        'from open_webui.apps.webui.routers.': 'from open_webui.routers.',
+        'from open_webui.apps.webui.utils.': 'from open_webui.utils.',
+        'from open_webui.apps.webui.main': 'from open_webui.main',
         'from utils': 'from open_webui.utils',
         'from apps': 'from open_webui.apps',
         'from main': 'from open_webui.main',

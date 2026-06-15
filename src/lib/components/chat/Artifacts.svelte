@@ -239,7 +239,7 @@
 		<div class="flex-1 w-full h-full">
 			<div class=" h-full flex flex-col">
 				{#if contents.length > 0}
-					<div class="max-w-full w-full h-full dark:bg-black">
+					<div class="max-w-full w-full h-full bg-white dark:bg-black">
 						{#if contents[selectedContentIdx].type === 'iframe'}
 							<iframe
 								bind:this={iframeElement}

@@ -82,6 +82,7 @@ from open_webui.utils.files import (
     get_image_base64_from_url,
     get_image_url_from_base64,
 )
+from open_webui.utils.model_handling import get_message_handling_style
 from open_webui.utils.filter import (
     get_sorted_filter_ids,
     process_filter_functions,
@@ -2073,6 +2074,7 @@ def apply_params_to_form_data(form_data, model):
         'stream_response': bool,
         'stream_delta_chunk_size': int,
         'function_calling': str,
+        'message_handling_style': str,
         'reasoning_tags': list,
         'reasoning_replay_format': str,
         'system': str,
@@ -2204,9 +2206,6 @@ def get_reasoning_format(
         None: skip reasoning (safe default for strict providers).
     """
     model = model if isinstance(model, dict) else {}
-    provider = model.get('provider', '')
-    normalized_model_id = (model_id or model.get('id') or model.get('name') or '').lower()
-    upstream_owned_by = (model.get('openai', {}).get('owned_by') or '').lower()
     model_info = model.get('info', {}) if isinstance(model.get('info', {}), dict) else {}
     model_info_params = model_info.get('params', {}) if isinstance(model_info.get('params', {}), dict) else {}
     model_info_meta = model_info.get('meta', {}) if isinstance(model_info.get('meta', {}), dict) else {}
@@ -2222,29 +2221,16 @@ def get_reasoning_format(
     if override_mode != 'auto':
         return override_mode
 
-    if provider == 'ollama':
+    style = get_message_handling_style(model, model_id)
+    if style in {'ollama', 'minimax'}:
         return 'think_tags'
-    if provider == 'llama.cpp':
-        return 'reasoning_content'
-    if 'minimax' in normalized_model_id:
-        return 'think_tags'
-    if (
-        normalized_model_id.startswith('z.ai.glm')
-        or normalized_model_id.startswith('glm-')
-        or '.glm-' in normalized_model_id
-        or upstream_owned_by == 'z-ai'
-    ):
+    if style in {'llama_cpp', 'zai_glm'}:
         return 'reasoning_content'
     return None
 
 
 def is_minimax_model(model_id: str | None, model: dict | None = None) -> bool:
-    model = model if isinstance(model, dict) else {}
-    normalized_model_id = (model_id or model.get('id') or model.get('name') or '').lower()
-    upstream_model_id = (model.get('openai', {}).get('id') or '').lower()
-    upstream_root = (model.get('openai', {}).get('root') or '').lower()
-
-    return any('minimax' in value for value in (normalized_model_id, upstream_model_id, upstream_root))
+    return get_message_handling_style(model, model_id) == 'minimax'
 
 
 def ensure_minimax_tool_continuation_budget(

@@ -37,7 +37,7 @@ from open_webui.models.access_grants import AccessGrants
 from open_webui.models.groups import Groups
 from open_webui.models.models import Models
 from open_webui.models.users import UserModel
-from open_webui.utils.access_control import check_model_access, has_connection_access
+from open_webui.utils.access_control import check_model_access, has_access, has_connection_access
 from open_webui.utils.anthropic import get_anthropic_models, is_anthropic_url
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.headers import get_custom_headers, include_user_info_headers
@@ -45,6 +45,7 @@ from open_webui.utils.misc import (
     convert_logit_bias_input_to_json,
     stream_chunks_handler,
 )
+from open_webui.utils.model_handling import get_message_handling_style
 from open_webui.utils.payload import (
     apply_model_params_to_body_openai,
     apply_system_prompt_to_body,
@@ -482,6 +483,12 @@ async def get_filtered_models(models, user, db=None):
         if model_info:
             if user.id == model_info.user_id or model_info.id in accessible_model_ids:
                 filtered_models.append(model)
+        else:
+            access_grants = model.get('access_grants') or model.get('info', {}).get('meta', {}).get(
+                'access_grants', []
+            )
+            if not access_grants or await has_access(user.id, 'read', access_grants, user_group_ids, db=db):
+                filtered_models.append(model)
     return filtered_models
 
 
@@ -809,6 +816,12 @@ def is_zai_glm_chat_completion(url: str, model: str) -> bool:
     return 'api.z.ai' in url_lower and model_lower.startswith('glm-')
 
 
+def should_apply_zai_glm_message_handling(url: str, model_id: str, model: dict | None = None) -> bool:
+    if get_message_handling_style(model, model_id) == 'zai_glm':
+        return True
+    return is_zai_glm_chat_completion(url, model_id)
+
+
 def payload_has_reasoning_content(messages: list[dict]) -> bool:
     return any(
         isinstance(message, dict) and bool(message.get('reasoning_content'))
@@ -1107,6 +1120,7 @@ async def generate_chat_completion(
 
     model_id = form_data.get('model')
     model_info = await Models.get_model_by_id(model_id)
+    model_access_item = None
 
     # Check model info and override the payload
     if model_info:
@@ -1128,7 +1142,8 @@ async def generate_chat_completion(
 
         await check_model_access(user, model_info, bypass_filter)
     else:
-        await check_model_access(user, None, bypass_filter)
+        model_access_item = request.app.state.MODELS.get(model_id) if request.app.state.MODELS else None
+        await check_model_access(user, model_access_item, bypass_filter)
 
     # Check if model is already in app state cache to avoid expensive get_all_models() call
     models = request.app.state.OPENAI_MODELS
@@ -1144,6 +1159,18 @@ async def generate_chat_completion(
             status_code=404,
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
+
+    metadata_params = metadata.get('params', {}) if isinstance(metadata, dict) else {}
+    metadata_params = metadata_params if isinstance(metadata_params, dict) else {}
+    model_info_params = model_info.params.model_dump() if model_info and model_info.params else {}
+    model_info_meta = model_info.meta.model_dump() if model_info and model_info.meta else {}
+    message_handling_style = (
+        metadata_params.get('message_handling_style')
+        or model_info_params.get('message_handling_style')
+        or model_info_meta.get('message_handling_style')
+    )
+    if message_handling_style is not None:
+        model = {**model, 'message_handling_style': message_handling_style}
 
     # Get the API config for the model
     api_config = request.app.state.config.OPENAI_API_CONFIGS.get(
@@ -1233,7 +1260,7 @@ async def generate_chat_completion(
                     part.get('text', '') for part in message['content'] if part.get('type') in ('input_text', 'text')
                 )
 
-    if not is_responses and is_zai_glm_chat_completion(url, payload.get('model', '')):
+    if not is_responses and should_apply_zai_glm_message_handling(url, payload.get('model', ''), model):
         payload = apply_zai_glm_reasoning_and_tool_params(payload)
 
     payload = json.dumps(payload)
@@ -1446,9 +1473,17 @@ async def responses(
 
     idx = 0
     model_id = form_data.model
+    model_info = await Models.get_model_by_id(model_id)
+    model_access_item = None
 
     # Enforce per-model access control
-    await check_model_access(user, await Models.get_model_by_id(model_id), BYPASS_MODEL_ACCESS_CONTROL)
+    if not model_info:
+        models = request.app.state.OPENAI_MODELS
+        if not models or model_id not in models:
+            await get_all_models(request, user=user)
+            models = request.app.state.OPENAI_MODELS
+        model_access_item = models.get(model_id) if models else None
+    await check_model_access(user, model_info or model_access_item, BYPASS_MODEL_ACCESS_CONTROL)
 
     body = json.dumps(payload)
 

@@ -71,6 +71,7 @@ def remove_open_webui_params(params: dict) -> dict:
         'stream_response': bool,
         'stream_delta_chunk_size': int,
         'function_calling': str,
+        'message_handling_style': str,
         'reasoning_tags': list,
         'reasoning_replay_format': str,
         'system': str,

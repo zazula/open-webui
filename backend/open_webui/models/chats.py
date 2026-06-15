@@ -294,18 +294,219 @@ class ChatTable:
 
         return changed
 
+    def _normalize_error_payload(self, error):
+        if error in (None, False):
+            return None
+
+        if error is True:
+            return error
+
+        if isinstance(error, str):
+            return error if error.strip() else None
+
+        if isinstance(error, dict):
+            content = error.get('content')
+            if isinstance(content, str):
+                content = content.strip()
+                return {**error, 'content': content} if content else None
+
+            if isinstance(content, dict):
+                if any(value not in (None, '', [], {}) for value in content.values()):
+                    return error
+                return None
+
+            if content in (None, False, [], {}):
+                if any(
+                    key != 'content' and value not in (None, '', [], {})
+                    for key, value in error.items()
+                ):
+                    return error
+                return None
+
+        return error
+
+    def _normalize_output_items(
+        self, output: list | None, *, mark_completed: bool = False
+    ) -> list | None:
+        if not isinstance(output, list):
+            return output
+
+        normalized_output = []
+        for item in output:
+            if not isinstance(item, dict):
+                normalized_output.append(item)
+                continue
+
+            normalized_item = dict(item)
+            if mark_completed and normalized_item.get('status') == 'in_progress':
+                normalized_item['status'] = 'completed'
+            normalized_output.append(normalized_item)
+
+        return normalized_output
+
+    def _has_terminal_payload(self, message: dict) -> bool:
+        if not isinstance(message, dict):
+            return False
+
+        content = message.get('content')
+        has_content = (
+            bool(content.strip())
+            if isinstance(content, str)
+            else content not in (None, '', [], {})
+        )
+
+        return bool(message.get('error') or message.get('output') or has_content)
+
+    def _should_finalize_stale_assistant_message(
+        self,
+        message: dict,
+        *,
+        force: bool = False,
+    ) -> bool:
+        if not isinstance(message, dict):
+            return False
+
+        if message.get('role') != 'assistant' or message.get('done') is True:
+            return False
+
+        if not self._has_terminal_payload(message):
+            return False
+
+        if force:
+            return True
+
+        timestamp = message.get('timestamp')
+        if not isinstance(timestamp, (int, float)):
+            return True
+
+        return (int(time.time()) - int(timestamp)) > 300
+
+    def _is_assistant_like_message(self, message: dict) -> bool:
+        if not isinstance(message, dict):
+            return False
+
+        assistant_keys = {
+            'model',
+            'output',
+            'usage',
+            'error',
+            'selectedModelId',
+            'statusHistory',
+            'followUps',
+            'sources',
+            'annotation',
+            'arena',
+        }
+        return any(key in message for key in assistant_keys) or message.get('parentId') is not None
+
+    def _normalize_message_payload(
+        self,
+        message_id: str,
+        message: dict,
+        existing: dict | None = None,
+    ) -> dict:
+        existing = existing if isinstance(existing, dict) else {}
+        payload = {
+            **existing,
+            **(message if isinstance(message, dict) else {}),
+        }
+
+        payload['id'] = message_id
+
+        if not isinstance(payload.get('childrenIds'), list):
+            payload['childrenIds'] = list(payload.get('childrenIds') or [])
+
+        if isinstance(payload.get('content'), str):
+            payload['content'] = sanitize_text_for_db(payload['content'])
+
+        if 'error' in payload:
+            payload['error'] = self._normalize_error_payload(payload.get('error'))
+            if payload['error'] is None:
+                payload.pop('error', None)
+
+        if 'output' in payload:
+            payload['output'] = self._normalize_output_items(
+                payload.get('output'),
+                mark_completed=payload.get('done') is True,
+            )
+
+        if not isinstance(payload.get('timestamp'), (int, float)):
+            payload['timestamp'] = int(time.time())
+
+        role = payload.get('role')
+        if role is None and self._is_assistant_like_message(payload):
+            payload['role'] = 'assistant'
+        elif role is None and 'content' in payload and payload.get('parentId') is None:
+            payload['role'] = 'user'
+
+        if payload.get('role') == 'assistant':
+            if self._should_finalize_stale_assistant_message(payload):
+                payload['done'] = True
+            elif 'done' not in payload:
+                payload['done'] = False
+        elif payload.get('role') == 'user' and 'done' not in payload:
+            payload['done'] = True
+
+        if payload.get('done') is True and 'output' in payload:
+            payload['output'] = self._normalize_output_items(
+                payload.get('output'),
+                mark_completed=True,
+            )
+
+        return payload
+
+    def _normalize_chat_payload(
+        self,
+        chat: dict,
+        *,
+        force_current: bool = False,
+    ) -> dict:
+        payload = self._clean_null_bytes(chat)
+        history = payload.get('history')
+        if not isinstance(history, dict):
+            return payload
+
+        messages = history.get('messages')
+        if not isinstance(messages, dict):
+            return payload
+
+        current_id = history.get('currentId')
+        for message_id, message in list(messages.items()):
+            normalized = self._normalize_message_payload(message_id, message)
+
+            if (
+                force_current
+                and message_id == current_id
+                and normalized.get('role') == 'assistant'
+                and normalized.get('done') is not True
+                and self._has_terminal_payload(normalized)
+            ):
+                normalized['done'] = True
+                if 'output' in normalized:
+                    normalized['output'] = self._normalize_output_items(
+                        normalized.get('output'),
+                        mark_completed=True,
+                    )
+
+            messages[message_id] = normalized
+
+        history['messages'] = messages
+        payload['history'] = history
+        return payload
+
     async def insert_new_chat(
         self, id: str, user_id: str, form_data: ChatForm, db: AsyncSession | None = None
     ) -> ChatModel | None:
         async with get_async_db_context(db) as session:
+            normalized_chat = self._normalize_chat_payload(form_data.chat, force_current=True)
             chat = ChatModel(
                 **{
                     'id': id,
                     'user_id': user_id,
                     'title': self._clean_null_bytes(
-                        form_data.chat['title'] if 'title' in form_data.chat else 'New Chat'
+                        normalized_chat['title'] if 'title' in normalized_chat else 'New Chat'
                     ),
-                    'chat': self._clean_null_bytes(form_data.chat),
+                    'chat': normalized_chat,
                     'folder_id': form_data.folder_id,
                     'created_at': int(time.time()),
                     'updated_at': int(time.time()),
@@ -319,7 +520,7 @@ class ChatTable:
 
             # Dual-write initial messages to chat_message table
             try:
-                history = form_data.chat.get('history', {})
+                history = normalized_chat.get('history', {})
                 messages = history.get('messages', {})
                 for message_id, message in messages.items():
                     if isinstance(message, dict) and message.get('role'):
@@ -336,12 +537,13 @@ class ChatTable:
 
     def _chat_import_form_to_chat_model(self, user_id: str, form_data: ChatImportForm) -> ChatModel:
         id = str(uuid.uuid4())
+        normalized_chat = self._normalize_chat_payload(form_data.chat, force_current=True)
         chat = ChatModel(
             **{
                 'id': id,
                 'user_id': user_id,
-                'title': self._clean_null_bytes(form_data.chat['title'] if 'title' in form_data.chat else 'New Chat'),
-                'chat': self._clean_null_bytes(form_data.chat),
+                'title': self._clean_null_bytes(normalized_chat['title'] if 'title' in normalized_chat else 'New Chat'),
+                'chat': normalized_chat,
                 'meta': form_data.meta,
                 'pinned': form_data.pinned,
                 'folder_id': form_data.folder_id,
@@ -405,7 +607,7 @@ class ChatTable:
         id: str,
         chat: dict,
         db: AsyncSession | None = None,
-    ) -> ChatModel | None:
+        ) -> ChatModel | None:
         """Persist updated chat content, sanitizing null bytes."""
         try:  # load the chat record for in-place mutation
             async with get_async_db_context(db) as session:
@@ -413,8 +615,14 @@ class ChatTable:
                 if chat_item is None:
                     return None
 
-                chat_item.chat = self._clean_null_bytes(chat)
-                chat_item.title = self._clean_null_bytes(chat['title']) if 'title' in chat else 'New Chat'
+                normalized_chat = self._normalize_chat_payload(chat, force_current=True)
+
+                chat_item.chat = normalized_chat
+                chat_item.title = (
+                    self._clean_null_bytes(normalized_chat['title'])
+                    if 'title' in normalized_chat
+                    else 'New Chat'
+                )
 
                 chat_item.updated_at = int(time.time())
 
@@ -606,14 +814,14 @@ class ChatTable:
         user_id = chat.user_id
         chat = chat.chat
         history = chat.get('history', {})
+        messages = history.setdefault('messages', {})
+        existing_message = messages.get(message_id, {})
 
-        if message_id in history.get('messages', {}):
-            history['messages'][message_id] = {
-                **history['messages'][message_id],
-                **message,
-            }
-        else:
-            history['messages'][message_id] = message
+        history['messages'][message_id] = self._normalize_message_payload(
+            message_id,
+            message,
+            existing=existing_message,
+        )
 
         history['currentId'] = message_id
 

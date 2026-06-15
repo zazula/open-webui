@@ -16,6 +16,7 @@
 		// Advanced
 		stream_response: null, // Set stream responses for this model individually
 		stream_delta_chunk_size: null, // Set the chunk size for streaming responses
+		message_handling_style: null,
 		function_calling: null,
 		reasoning_tags: null,
 		seed: null,
@@ -51,6 +52,16 @@
 	$: if (params) {
 		onChange(params);
 	}
+
+	const MESSAGE_HANDLING_STYLE_OPTIONS = [
+		{ value: null, label: 'Default' },
+		{ value: 'auto', label: 'Auto' },
+		{ value: 'generic', label: 'Generic' },
+		{ value: 'ollama', label: 'Ollama' },
+		{ value: 'llama_cpp', label: 'llama.cpp' },
+		{ value: 'minimax', label: 'MiniMax' },
+		{ value: 'zai_glm', label: 'Z.AI GLM' }
+	];
 </script>
 
 <div class=" space-y-1 text-xs pb-safe-bottom">
@@ -146,6 +157,35 @@
 			{/if}
 		</div>
 	{/if}
+
+	<div>
+		<Tooltip
+			content={$i18n.t(
+				'Overrides how Open WebUI interprets responses for this chat or model. Use an explicit style for aliased models whose IDs do not reveal the provider-specific reasoning or tool-call format.'
+			)}
+			placement="top-start"
+			className="inline-tooltip"
+		>
+			<div class="py-0.5 flex w-full justify-between items-center gap-3">
+				<div class="self-center text-xs">
+					{$i18n.t('Message Handling Style')}
+				</div>
+
+				<div class="shrink-0">
+					<select
+						class="bg-transparent text-xs outline-hidden text-right"
+						bind:value={params.message_handling_style}
+					>
+						{#each MESSAGE_HANDLING_STYLE_OPTIONS as option}
+							<option value={option.value}>
+								{$i18n.t(option.label)}
+							</option>
+						{/each}
+					</select>
+				</div>
+			</div>
+		</Tooltip>
+	</div>
 
 	<div>
 		<Tooltip

@@ -9,6 +9,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import time
 import uuid
 from fnmatch import fnmatch
@@ -72,6 +73,10 @@ TTS_STREAM_CHUNK_SIZE: int = 1024
 
 SPEECH_CACHE_DIR = CACHE_DIR / 'audio' / 'speech'
 SPEECH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+INLINE_MEDIA_BLOCK_RE = re.compile(r'<(audio|video|iframe)\b[^>]*>[\s\S]*?</\1>', re.IGNORECASE)
+INLINE_MEDIA_TAG_RE = re.compile(r'<(audio|video|iframe|source|track|img)\b[^>]*/?>', re.IGNORECASE)
+INLINE_MEDIA_DATA_URI_RE = re.compile(r'data:[^,\s"<>]+,[A-Za-z0-9+/=]{20,}')
 
 
 def is_audio_conversion_required(file_path):
@@ -665,6 +670,13 @@ async def speech(request: Request, user=Depends(get_verified_user)):
     except Exception as exc:
         log.exception(exc)
         raise HTTPException(status_code=400, detail='Invalid JSON payload')
+
+    if isinstance(payload, dict) and isinstance(payload.get('input'), str):
+        sanitized_input = payload['input']
+        sanitized_input = INLINE_MEDIA_BLOCK_RE.sub('', sanitized_input)
+        sanitized_input = INLINE_MEDIA_TAG_RE.sub('', sanitized_input)
+        sanitized_input = INLINE_MEDIA_DATA_URI_RE.sub('', sanitized_input)
+        payload['input'] = sanitized_input
 
     handler = _TTS_ENGINES.get(engine)
     if handler is None:

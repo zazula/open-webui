@@ -2364,7 +2364,11 @@
 	"Your entire contribution will go directly to the plugin developer; Open WebUI does not take any percentage. However, the chosen funding platform might have its own fees.": "",
 	"Your message text or inputs": "",
 	"Your usage stats have been successfully synced.": "",
+	"Z.AI GLM": "",
 	"YouTube": "",
 	"Youtube Language": "",
-	"Youtube Proxy URL": ""
+	"Youtube Proxy URL": "",
+	"Message Handling Style": "",
+	"MiniMax": "",
+	"Overrides how Open WebUI interprets responses for this chat or model. Use an explicit style for aliased models whose IDs do not reveal the provider-specific reasoning or tool-call format.": ""
 }

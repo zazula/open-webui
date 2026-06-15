@@ -32,10 +32,10 @@
 	};
 </script>
 
-<div class="relative {className}">
+<div class={`relative bg-white dark:bg-black ${className}`}>
 	<PanzoomContainer
 		bind:this={panzoomRef}
-		className="flex h-full max-h-full justify-center items-center"
+		className="flex h-full max-h-full justify-center items-center bg-white dark:bg-black"
 	>
 		{@html DOMPurify.sanitize(svg, {
 			USE_PROFILES: { svg: true, svgFilters: true }, // allow <svg>, <defs>, <filter>, etc.

@@ -388,9 +388,7 @@ async def check_model_access(user, model, db=None):
             raise Exception('Model not found')
     else:
         model_info = await Models.get_model_by_id(model.get('id'), db=db)
-        if not model_info:
-            raise Exception('Model not found')
-        elif not (
+        if model_info and not (
             user.id == model_info.user_id
             or await AccessGrants.has_access(
                 user_id=user.id,
@@ -402,9 +400,23 @@ async def check_model_access(user, model, db=None):
         ):
             raise Exception('Model not found')
 
-        # Enforce access on chained base models
-        if not await has_base_model_access(user.id, model_info, db=db):
-            raise Exception('Model not found')
+        if model_info:
+            # Enforce access on chained base models
+            if not await has_base_model_access(user.id, model_info, db=db):
+                raise Exception('Model not found')
+        else:
+            access_grants = (
+                model.get('access_grants')
+                or model.get('info', {}).get('meta', {}).get('access_grants')
+                or []
+            )
+            if access_grants and not await has_access(
+                user.id,
+                permission='read',
+                access_grants=access_grants,
+                db=db,
+            ):
+                raise Exception('Model not found')
 
 
 async def get_filtered_models(models, user, db=None):
@@ -448,16 +460,29 @@ async def get_filtered_models(models, user, db=None):
 
             model_info = model_infos.get(model['id'])
             if model_info:
+                access_grants = (
+                    model.get('access_grants')
+                    or model_info.get('access_grants')
+                    or model_info.get('meta', {}).get('access_grants')
+                    or []
+                )
                 if (
                     (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL)
                     or user.id == model_info.get('user_id')
                     or model['id'] in accessible_model_ids
+                    or (not model_info.get('user_id') and not access_grants)
                 ):
                     filtered_models.append(model)
             elif user.role == 'admin':
                 # No DB entry means no access control configured yet;
                 # only admins can see unconfigured models.
                 filtered_models.append(model)
+            else:
+                access_grants = model.get('access_grants') or model.get('info', {}).get('meta', {}).get(
+                    'access_grants', []
+                )
+                if not access_grants:
+                    filtered_models.append(model)
 
         return filtered_models
     else:

@@ -18,11 +18,15 @@ cd "$SCRIPT_DIR" || exit 1
 
 # ── Playwright browser installation (if configured) ──────────────────────────
 
+PLAYWRIGHT_REMOTE_ENDPOINT="${PLAYWRIGHT_WS_URL:-${PLAYWRIGHT_WS_URI:-}}"
+
 if [[ "${WEB_LOADER_ENGINE,,}" == "playwright" ]]; then
-  if [[ -z "${PLAYWRIGHT_WS_URL:-}" ]]; then
+  if [[ -z "${PLAYWRIGHT_REMOTE_ENDPOINT}" ]]; then
     echo "Installing Playwright Chromium browser..."
     playwright install chromium
     playwright install-deps chromium
+  else
+    echo "Using remote Playwright endpoint: skipping local Chromium install."
   fi
   python -c "import nltk; nltk.download('punkt_tab')"
 fi
