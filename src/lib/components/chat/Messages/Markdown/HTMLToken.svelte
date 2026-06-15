@@ -37,13 +37,14 @@
 		{/if}
 	{:else if html && html.includes('<audio')}
 		{@const audioAttrMatch = token.text.match(/<audio[^>]*\ssrc=["']([^"']+)["'][^>]*>/i)}
-		{@const audioInnerMatch = !audioAttrMatch
-			? token.text.match(/<audio[^>]*>([\s\S]*?)<\/audio>/)
+		{@const audioSourceMatch = !audioAttrMatch
+			? token.text.match(/<source[^>]*\ssrc=["']([^"']+)["'][^>]*>/i)
 			: null}
 		{@const rawAudioSrc =
-			(audioAttrMatch && audioAttrMatch[1]) || (audioInnerMatch && audioInnerMatch[1]) || ''}
-		{@const audioSrc = /^(https?:\/\/|data:audio\/)/i.test(rawAudioSrc)
-			? rawAudioSrc.replaceAll('&amp;', '&')
+			(audioAttrMatch && audioAttrMatch[1]) || (audioSourceMatch && audioSourceMatch[1]) || ''}
+		{@const normalizedAudioSrc = rawAudioSrc.replaceAll('&amp;', '&').trim()}
+		{@const audioSrc = /^(https?:\/\/|\/(?!\/))/i.test(normalizedAudioSrc)
+			? normalizedAudioSrc
 			: ''}
 		{@const audioAutoplay = /<audio[^>]*\sautoplay(?:[\s=>])/i.test(token.text)}
 		{#if audioSrc}
@@ -55,8 +56,6 @@
 				controls
 				autoplay={audioAutoplay}
 			></audio>
-		{:else}
-			{token.text}
 		{/if}
 	{:else if html && html.trimStart().startsWith('<svg')}
 		<div class="max-w-full overflow-x-auto">
