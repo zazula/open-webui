@@ -1679,18 +1679,30 @@ async def chat_completion(
 
     metadata = {}
     try:
-        model_info = None
+        model_info = await Models.get_model_by_id(model_id) if model_id else None
+        model_info_meta = model_info.meta.model_dump() if model_info and model_info.meta else {}
         if not model_item.get('direct', False):
-            if model_id not in request.app.state.MODELS:
+            if model_id in request.app.state.MODELS:
+                model = request.app.state.MODELS[model_id]
+            elif model_info and model_info.base_model_id:
+                model = {
+                    **(
+                        request.app.state.MODELS.get(model_info.base_model_id)
+                        or request.app.state.MODELS.get(model_info.base_model_id.split(':')[0])
+                        or {}
+                    ),
+                    'id': model_id,
+                    'name': model_info.name or model_id,
+                    'info': model_info.model_dump(),
+                    'preset': True,
+                }
+            else:
                 raise Exception('Model not found')
-
-            model = request.app.state.MODELS[model_id]
-            model_info = await Models.get_model_by_id(model_id)
 
             # Check if user has access to the model
             if not BYPASS_MODEL_ACCESS_CONTROL and (user.role != 'admin' or not BYPASS_ADMIN_ACCESS_CONTROL):
                 try:
-                    await check_model_access(user, model)
+                    await check_model_access(user, model_info or model)
                 except Exception as e:
                     raise e
         else:
