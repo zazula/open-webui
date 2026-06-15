@@ -188,6 +188,9 @@ async def generate_chat_completion(
         models = request.app.state.MODELS
 
     model_id = form_data['model']
+    metadata_model = (form_data.get('metadata') or {}).get('model')
+    if model_id not in models and isinstance(metadata_model, dict) and metadata_model.get('id') == model_id:
+        models = {**models, model_id: metadata_model}
     if model_id not in models:
         raise Exception('Model not found')
 
@@ -320,6 +323,9 @@ async def chat_completed(request: Request, form_data: dict, user: Any):
         raise Exception('Missing message id')
 
     model_id = data['model']
+    metadata_model = (data.get('metadata') or {}).get('model')
+    if model_id not in models and isinstance(metadata_model, dict) and metadata_model.get('id') == model_id:
+        models = {**models, model_id: metadata_model}
     if model_id not in models:
         raise Exception('Model not found')
 
