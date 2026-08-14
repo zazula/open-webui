@@ -720,6 +720,17 @@ describe('voiceProtocol', () => {
 		});
 	});
 
+	it('recognizes a completed partial reasoning record as structured transport', () => {
+		const partialReasoning =
+			'[\n{"type":"reasoning","text":"Fixture reasoning must never render."},';
+
+		expect(planVoiceProtocolContent(partialReasoning, 'both')).toMatchObject({
+			hasStructuredContent: true,
+			displayText: null,
+			voiceText: null
+		});
+	});
+
 	it('falls back to malformed inner output_text after a completed Responses wrapper', () => {
 		const malformedInnerOutput =
 			'[{"type":"voice","text":"Visible fallback"}{"type":"display","text":"Missing comma"}]';

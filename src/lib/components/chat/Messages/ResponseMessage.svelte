@@ -186,19 +186,27 @@
 		(model?.info?.meta?.capabilities?.status_updates ?? true) &&
 		statusEntries.length > 0 &&
 		!(statusEntries.at(-1)?.hidden ?? false);
-	$: responseChannelPlan = planVoiceProtocolContent(
+	$: responseOutputText = getOutputText(message.output);
+	$: responseContentChannelPlan = planVoiceProtocolContent(
 		message.content,
 		$settings?.responseOutputChannel ?? 'both'
 	);
+	$: responseOutputChannelPlan = planVoiceProtocolContent(
+		responseOutputText,
+		$settings?.responseOutputChannel ?? 'both'
+	);
+	$: responseChannelPlan = responseOutputChannelPlan.hasStructuredContent
+		? responseOutputChannelPlan
+		: responseContentChannelPlan;
 	// Structured channel payloads are transport data. Render only their display
 	// channel rather than exposing the raw JSON while the response streams. In
 	// particular, do not fall back to `message.content` when a partial record
 	// contains only reasoning or voice; that fallback briefly exposes the raw
 	// transport before the next display record arrives.
-	$: visibleResponseContent = getOutputText(message.output) ||
+	$: visibleResponseContent =
 		(responseChannelPlan.hasStructuredContent
 			? (responseChannelPlan.displayText ?? '')
-			: removeAllDetails(message.content ?? ''));
+			: responseOutputText || removeAllDetails(message.content ?? ''));
 	$: hasResponseContent = Boolean((message.content ?? '').trim() || message.output?.length);
 
 	let edit = false;
