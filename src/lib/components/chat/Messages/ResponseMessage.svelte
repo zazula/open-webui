@@ -198,6 +198,10 @@
 	$: responseChannelPlan = responseOutputChannelPlan.hasStructuredContent
 		? responseOutputChannelPlan
 		: responseContentChannelPlan;
+	// ContentRenderer normally gives `output` precedence over `content`. Do not
+	// pass a raw structured transport output through that path: it would bypass
+	// the display-channel filtering above while the stream is incomplete.
+	$: renderedOutput = responseChannelPlan.hasStructuredContent ? [] : message.output;
 	// Structured channel payloads are transport data. Render only their display
 	// channel rather than exposing the raw JSON while the response streams. In
 	// particular, do not fall back to `message.content` when a partial record
@@ -841,7 +845,7 @@
 								<ContentRenderer
 									id={`${chatId}-${message.id}`}
 									content={visibleResponseContent}
-									output={message.output}
+					output={renderedOutput}
 									sources={message.sources}
 									floatingButtons={message?.done &&
 										!readOnly &&
