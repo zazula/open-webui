@@ -758,13 +758,14 @@
 			}
 
 			const model = atSelectedModel ?? $models.find((m) => m.id === selectedModels[0]);
+			const availableTools = $tools ?? [];
 			if (model) {
 				// Set Default Tools
 				if (model?.info?.meta?.toolIds) {
 					const defaultIds = [
 						...new Set(
 							[...(model?.info?.meta?.toolIds ?? [])].filter((id) =>
-								$tools.find((t) => t.id === id)
+								availableTools.find((t) => t.id === id)
 							)
 						)
 					];
@@ -773,7 +774,7 @@
 					const unauthed = [];
 					const authed = [];
 					for (const id of defaultIds) {
-						const tool = $tools.find((t) => t.id === id);
+						const tool = availableTools.find((t) => t.id === id);
 						if (tool && tool.authenticated === false) {
 							const parts = id.split(':');
 							const serverId = parts.at(-1) ?? id;
