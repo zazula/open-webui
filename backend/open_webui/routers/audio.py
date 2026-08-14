@@ -1322,7 +1322,12 @@ async def transcription(
         ext = safe_name.rsplit('.', 1)[-1].lower() if '.' in safe_name else ''
 
         allowed_extensions = await Config.get('audio.stt.allowed_extensions', [])
-        allowed_extensions = allowed_extensions or AUDIO_STT_ALLOWED_EXTENSIONS.value or DEFAULT_STT_ALLOWED_EXTENSIONS
+        # v0.11 stores this setting as a plain list rather than a PersistentConfig.
+        allowed_extensions = (
+            allowed_extensions
+            or AUDIO_STT_ALLOWED_EXTENSIONS
+            or DEFAULT_STT_ALLOWED_EXTENSIONS
+        )
         if isinstance(allowed_extensions, str):
             allowed_extensions = allowed_extensions.split(',')
         allowed_extensions = [
