@@ -30,12 +30,19 @@
 		copyToClipboard as _copyToClipboard,
 		approximateToHumanReadable,
 		getMessageContentParts,
+		processDetails,
 		sanitizeResponseContent,
 		createMessagesList,
 		formatDate,
 		removeDetails,
 		removeAllDetails
 	} from '$lib/utils';
+	import {
+		getAudioSupportSnapshot,
+		reportAudioDebug,
+		summarizeAudioBlob,
+		summarizeAudioResponse
+	} from '$lib/utils/audio';
 	import { WEBUI_API_BASE_URL, WEBUI_BASE_URL } from '$lib/constants';
 	import equal from 'fast-deep-equal';
 
@@ -65,8 +72,12 @@
 	import FullHeightIframe from '$lib/components/common/FullHeightIframe.svelte';
 	import OutputEditView from './OutputEditView.svelte';
 	import {
+		extractResponseMessageText,
 		getCopyableVoiceProtocolText,
+		getDisplayableVoiceProtocolText,
+		getSpeakableVoiceProtocolText,
 		planVoiceProtocolContent,
+		resolveVoiceProtocolDisplayText,
 		type VoiceProtocolContent
 	} from '$lib/utils/voiceProtocol';
 
@@ -207,6 +218,7 @@
 	let loadingSpeech = false;
 	let speakAbort: AbortController | null = null;
 	let channelPlan = planVoiceProtocolContent(null);
+	let outputChannelPlan = planVoiceProtocolContent(null);
 	let displayContent = '';
 	let speechContent = '';
 	let copyableContent = '';
@@ -235,7 +247,16 @@
 			if (itemType === 'message') {
 				for (const contentPart of item?.content ?? []) {
 					const text = contentPart?.text?.trim() ?? '';
-					if (text) {
+					if (!text) {
+						continue;
+					}
+
+					const displayableText = getDisplayableVoiceProtocolText(text);
+					const transportPlan = planVoiceProtocolContent(text);
+
+					if (displayableText) {
+						content = `${content}${displayableText}\n`;
+					} else if (!transportPlan.hasStructuredContent) {
 						content = `${content}${text}\n`;
 					}
 				}
@@ -277,16 +298,84 @@
 		return content.trim();
 	};
 
-	$: channelPlan = planVoiceProtocolContent(message?.content, $settings?.responseOutputChannel ?? 'both');
-	$: displayContent = removeAllDetails(
-		serializeOutputForDisplay(message?.output) || channelPlan.displayText || ''
+	$: channelPlan = planVoiceProtocolContent(
+		message?.content,
+		$settings?.responseOutputChannel ?? 'both'
 	);
-	$: speechContent = channelPlan.voiceText ?? channelPlan.displayText ?? '';
+	$: outputChannelPlan = planVoiceProtocolContent(
+		extractResponseMessageText(message?.output),
+		$settings?.responseOutputChannel ?? 'both'
+	);
+	const stripBufferedStructuredText = (
+		displayText: string | null | undefined,
+		bufferedParts: Array<string | null | undefined>
+	) => {
+		if (!displayText) return '';
+		let nextDisplayText = displayText;
+
+		for (const bufferedPart of bufferedParts) {
+			if (!bufferedPart) continue;
+			nextDisplayText = nextDisplayText.replace(bufferedPart, '');
+		}
+
+		return nextDisplayText.trim();
+	};
+	$: {
+		const serializedOutputContent = serializeOutputForDisplay(message?.output);
+		const rawMessageContent = typeof message?.content === 'string' ? message.content : '';
+		const bufferedDisplayText =
+			message?.done === true
+				? channelPlan.displayText || ''
+				: stripBufferedStructuredText(channelPlan.displayText, [
+						channelPlan.rawPreviewText,
+						channelPlan.rawDetailsText
+					]);
+		const resolvedDisplay = resolveVoiceProtocolDisplayText({
+			serializedOutputContent,
+			rawMessageContent,
+			bufferedDisplayText,
+			channelPlan,
+			done: message?.done
+		});
+
+		if (resolvedDisplay.shouldUseStructuredStreamDisplay) {
+			console.debug('[ResponseMessage:structured-display-override]', {
+				messageId: message?.id,
+				done: message?.done,
+				serializedOutputPreview: serializedOutputContent.slice(0, 240),
+				parsedDisplayPreview: bufferedDisplayText.slice(0, 240),
+				hasOutput: Boolean(message?.output?.length)
+			});
+		} else if (resolvedDisplay.usedCompletedFallback) {
+			console.warn('[ResponseMessage:structured-display-fallback]', {
+				messageId: message?.id,
+				done: message?.done,
+				hasOutput: Boolean(message?.output?.length),
+				serializedOutputLength: serializedOutputContent.length,
+				rawContentLength: rawMessageContent.length,
+				fallbackPreview: resolvedDisplay.displayText.slice(0, 240)
+			});
+		}
+
+		displayContent = processDetails(resolvedDisplay.displayText);
+	}
+	const firstNonEmptyText = (...values: Array<string | null | undefined>) =>
+		values.find((value) => (value ?? '').trim().length > 0) ?? '';
+
+	$: speechContent = firstNonEmptyText(
+		getSpeakableVoiceProtocolText(message?.content, $settings?.responseOutputChannel ?? 'both'),
+		outputChannelPlan.voiceText,
+		channelPlan.hasStructuredContent ? '' : copyableContent,
+		channelPlan.hasStructuredContent ? '' : removeAllDetails(displayContent || ''),
+		channelPlan.hasStructuredContent ? '' : removeAllDetails(message?.content || '')
+	);
 	$: copyableContent = getCopyableVoiceProtocolText(
 		message?.content,
 		$settings?.responseOutputChannel ?? 'both'
 	);
-	$: isVoiceOnlyMessage = Boolean(message?.done && !displayContent && channelPlan.voiceText);
+	$: isVoiceOnlyMessage = Boolean(
+		message?.done && !displayContent && (channelPlan.voiceText || outputChannelPlan.voiceText)
+	);
 	$: {
 		const renderKey = `${message?.id ?? ''}:${message?.done ? 'done' : 'streaming'}:${
 			displayContent?.length ?? 0
@@ -341,7 +430,28 @@
 			: $config?.audio?.tts?.voice);
 
 	const speak = async () => {
+		console.debug('[ResponseMessage:speak:start]', {
+			messageId: message?.id,
+			isVoiceOnlyMessage,
+			channelPlan,
+			displayContentLength: displayContent?.length ?? 0,
+			speechContentLength: speechContent?.length ?? 0,
+			copyableContentLength: copyableContent?.length ?? 0,
+			messageContentType: Array.isArray(message?.content) ? 'array' : typeof message?.content,
+			messageContentPreview:
+				typeof message?.content === 'string'
+					? message.content.slice(0, 240)
+					: (JSON.stringify(message?.content)?.slice(0, 240) ?? '')
+		});
+
 		if (!speechContent.trim().length) {
+			console.debug('[ResponseMessage:speak:empty]', {
+				messageId: message?.id,
+				channelPlan,
+				displayContent,
+				copyableContent,
+				messageContent: message?.content
+			});
 			toast.info($i18n.t('No content to speak'));
 			return;
 		}
@@ -391,6 +501,13 @@
 				content,
 				$config?.audio?.tts?.split_on ?? 'punctuation'
 			);
+			console.debug('[ResponseMessage:speak:parts]', {
+				messageId: message?.id,
+				voiceId: getVoiceId(),
+				engine: $settings.audio?.tts?.engine,
+				splitOn: $config?.audio?.tts?.split_on ?? 'punctuation',
+				parts: messageContentParts
+			});
 
 			if (!messageContentParts.length) {
 				toast.info($i18n.t('No content to speak'));
@@ -428,6 +545,11 @@
 					if (signal.aborted) return;
 
 					if (url && speaking) {
+						console.debug('[ResponseMessage:speak:enqueue]', {
+							messageId: message?.id,
+							sentence,
+							url
+						});
 						$audioQueue.enqueue(url);
 						loadingSpeech = false;
 					}
@@ -448,8 +570,36 @@
 					if (signal.aborted) return;
 
 					if (res && speaking) {
+						reportAudioDebug({
+							stage: 'tts:response-message:response',
+							id: `${message.id}`,
+							detail: {
+								source: 'response-message',
+								messageId: message?.id,
+								voiceId,
+								sentenceLength: sentence.length,
+								...summarizeAudioResponse(res),
+								support: getAudioSupportSnapshot(res.headers.get('content-type'))
+							}
+						});
 						const blob = await res.blob();
 						const url = URL.createObjectURL(blob);
+						reportAudioDebug({
+							stage: 'tts:response-message:blob',
+							id: `${message.id}`,
+							detail: {
+								source: 'response-message',
+								messageId: message?.id,
+								voiceId,
+								sentenceLength: sentence.length,
+								...(await summarizeAudioBlob(blob, res.headers.get('content-type')))
+							}
+						});
+						console.debug('[ResponseMessage:speak:enqueue]', {
+							messageId: message?.id,
+							sentence,
+							url
+						});
 						$audioQueue.enqueue(url);
 						loadingSpeech = false;
 					}

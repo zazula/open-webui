@@ -35,6 +35,7 @@ from pydub.silence import split_on_silence
 from pydub.utils import mediainfo
 
 from open_webui.config import (
+    AUDIO_STT_ALLOWED_EXTENSIONS,
     CACHE_DIR,
     ELEVENLABS_API_BASE_URL,
     WHISPER_COMPUTE_TYPE,
@@ -70,6 +71,17 @@ MAX_FILE_SIZE: int = MAX_FILE_SIZE_MB * 1024 * 1024
 AZURE_MAX_FILE_SIZE_MB: int = 200
 AZURE_MAX_FILE_SIZE: int = AZURE_MAX_FILE_SIZE_MB * 1024 * 1024
 TTS_STREAM_CHUNK_SIZE: int = 1024
+DEFAULT_STT_ALLOWED_EXTENSIONS = [
+    'mp3',
+    'wav',
+    'm4a',
+    'webm',
+    'ogg',
+    'flac',
+    'mp4',
+    'mpga',
+    'mpeg',
+]
 
 SPEECH_CACHE_DIR = CACHE_DIR / 'audio' / 'speech'
 SPEECH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -77,6 +89,27 @@ SPEECH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 INLINE_MEDIA_BLOCK_RE = re.compile(r'<(audio|video|iframe)\b[^>]*>[\s\S]*?</\1>', re.IGNORECASE)
 INLINE_MEDIA_TAG_RE = re.compile(r'<(audio|video|iframe|source|track|img)\b[^>]*/?>', re.IGNORECASE)
 INLINE_MEDIA_DATA_URI_RE = re.compile(r'data:[^,\s"<>]+,[A-Za-z0-9+/=]{20,}')
+
+
+def _mp3_file_response(file_path: Path, *, source_content_type: Optional[str] = None):
+    headers = {'X-Accel-Buffering': 'no'}
+    if source_content_type:
+        headers['X-OWUI-Source-Content-Type'] = source_content_type
+
+    log.info(
+        'speech-file-response path=%s media_type=%s source_content_type=%s size=%s',
+        file_path,
+        'audio/mpeg',
+        source_content_type,
+        file_path.stat().st_size if file_path.exists() else None,
+    )
+
+    return FileResponse(
+        file_path,
+        media_type='audio/mpeg',
+        filename=file_path.name,
+        headers=headers,
+    )
 
 
 def is_audio_conversion_required(file_path):
@@ -230,6 +263,13 @@ class STTConfigForm(BaseModel):
 class AudioConfigUpdateForm(BaseModel):
     tts: TTSConfigForm
     stt: STTConfigForm
+
+
+class AudioDebugEventForm(BaseModel):
+    stage: str
+    id: Optional[str] = None
+    path: Optional[str] = None
+    detail: Optional[dict] = None
 
 
 @router.get('/config')
@@ -472,7 +512,7 @@ async def _tts_openai(request, payload, file_path, file_body_path, user):
         async with aiofiles.open(file_body_path, 'w') as f:
             await f.write(json.dumps(payload))
 
-        return FileResponse(file_path)
+        return _mp3_file_response(file_path, source_content_type=content_type)
     except Exception as exc:
         log.exception(exc)
         await _raise_tts_error(exc, r)
@@ -512,7 +552,7 @@ async def _tts_elevenlabs(request, payload, file_path, file_body_path, user):
             )
 
         await _write_tts_cache(file_path, await r.read(), file_body_path, payload)
-        return FileResponse(file_path)
+        return _mp3_file_response(file_path, source_content_type=content_type)
     except Exception as exc:
         log.exception(exc)
         await _raise_tts_error(exc, r)
@@ -547,7 +587,7 @@ async def _tts_azure(request, payload, file_path, file_body_path, user):
         ) as r:
             r.raise_for_status()
             await _write_tts_cache(file_path, await r.read(), file_body_path, payload)
-        return FileResponse(file_path)
+        return _mp3_file_response(file_path, source_content_type=output_format)
     except Exception as exc:
         log.exception(exc)
         await _raise_tts_error(exc, r)
@@ -584,7 +624,7 @@ async def _tts_transformers(request, payload, file_path, file_body_path, user):
     # Audio file already written by sf.write; just persist the request metadata.
     async with aiofiles.open(file_body_path, 'w') as f:
         await f.write(json.dumps(payload))
-    return FileResponse(file_path)
+    return _mp3_file_response(file_path, source_content_type='audio/wav')
 
 
 async def _tts_mistral(request, payload, file_path, file_body_path, user):
@@ -620,7 +660,7 @@ async def _tts_mistral(request, payload, file_path, file_body_path, user):
             raise ValueError('No audio_data in Mistral TTS response')
 
         await _write_tts_cache(file_path, base64.b64decode(audio_b64), file_body_path, payload)
-        return FileResponse(file_path)
+        return _mp3_file_response(file_path, source_content_type='application/json+base64')
     except Exception as exc:
         log.exception(exc)
         await _raise_tts_error(exc, r)
@@ -663,7 +703,8 @@ async def speech(request: Request, user=Depends(get_verified_user)):
 
     # Return cached result if available
     if file_path.is_file():
-        return FileResponse(file_path)
+        log.info('speech-cache-hit path=%s size=%s', file_path, file_path.stat().st_size)
+        return _mp3_file_response(file_path)
 
     try:
         payload = json.loads(body)
@@ -683,6 +724,19 @@ async def speech(request: Request, user=Depends(get_verified_user)):
         raise HTTPException(status_code=400, detail=f'Unsupported TTS engine: {engine}')
 
     return await handler(request, payload, file_path, file_body_path, user)
+
+
+@router.post('/debug')
+async def audio_debug(form_data: AudioDebugEventForm, request: Request, user=Depends(get_verified_user)):
+    log.info(
+        'audio-debug user=%s stage=%s id=%s path=%s detail=%s',
+        getattr(user, 'email', user.id),
+        form_data.stage,
+        form_data.id,
+        form_data.path,
+        json.dumps(form_data.detail, ensure_ascii=False, sort_keys=True),
+    )
+    return {'ok': True}
 
 
 async def _transcribe_whisper(request, file_path, languages, file_dir, id):
@@ -1241,6 +1295,18 @@ async def transcription(
         ext = safe_name.rsplit('.', 1)[-1].lower() if '.' in safe_name else ''
 
         allowed_extensions = getattr(request.app.state.config, 'STT_ALLOWED_EXTENSIONS', [])
+        allowed_extensions = (
+            allowed_extensions
+            or AUDIO_STT_ALLOWED_EXTENSIONS.value
+            or DEFAULT_STT_ALLOWED_EXTENSIONS
+        )
+        if isinstance(allowed_extensions, str):
+            allowed_extensions = allowed_extensions.split(',')
+        allowed_extensions = [
+            extension.strip().lower().lstrip('.')
+            for extension in allowed_extensions
+            if extension and extension.strip()
+        ]
         if allowed_extensions and ext not in allowed_extensions:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

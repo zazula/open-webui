@@ -67,6 +67,7 @@
 	import { createNoteHandler } from '../notes/utils';
 	import { getSuggestionRenderer } from '../common/RichTextInput/suggestions';
 
+	import CallOverlay from './MessageInput/CallOverlay.svelte';
 	import InputMenu from './MessageInput/InputMenu.svelte';
 	import VoiceRecording from './MessageInput/VoiceRecording.svelte';
 
@@ -111,7 +112,11 @@
 	export let onChange: Function = () => {};
 
 	export let createMessagePair: Function;
+	export let submitPrompt: Function = () => {};
 	export let stopResponse: Function;
+	export let eventTarget: EventTarget;
+	export let chatId = null;
+	export let modelId = null;
 
 	export let autoScroll = false;
 	export let generating = false;
@@ -122,6 +127,7 @@
 
 	let selectedModelIds = [];
 	$: selectedModelIds = atSelectedModel !== undefined ? [atSelectedModel.id] : selectedModels;
+	$: showCompactCallOverlay = $showCallOverlay;
 
 	export let history;
 	export let taskIds = null;
@@ -1230,9 +1236,9 @@
 						}}
 					/>
 
-					<div class={recording ? '' : 'hidden'}>
-						<VoiceRecording
-							bind:recording
+						<div class={recording ? '' : 'hidden'}>
+							<VoiceRecording
+								bind:recording
 							onCancel={async () => {
 								recording = false;
 
@@ -1252,12 +1258,26 @@
 								if ($settings?.speechAutoSend ?? false) {
 									dispatch('submit', prompt);
 								}
-							}}
-						/>
-					</div>
-					<form
-						class="w-full flex flex-col gap-1.5 {recording ? 'hidden' : ''}"
-						on:submit|preventDefault={() => {
+								}}
+							/>
+						</div>
+						{#if showCompactCallOverlay}
+							<CallOverlay
+								compact={true}
+								bind:files
+								{submitPrompt}
+								{stopResponse}
+								modelId={modelId ?? selectedModelIds?.at(0) ?? null}
+								{chatId}
+								{eventTarget}
+								on:close={() => {
+									showCallOverlay.set(false);
+								}}
+							/>
+						{/if}
+						<form
+							class="w-full flex flex-col gap-1.5 {recording ? 'hidden' : ''}"
+							on:submit|preventDefault={() => {
 							// check if selectedModels support image input
 							dispatch('submit', prompt);
 						}}
@@ -2053,13 +2073,32 @@
 																return;
 															}
 
-															// check if user has access to getUserMedia
 															try {
-																let stream = await navigator.mediaDevices.getUserMedia({
-																	audio: true
-																});
-																// If the user grants the permission, proceed to show the call overlay
+																if (
+																	!navigator.mediaDevices ||
+																	typeof navigator.mediaDevices.getUserMedia !== 'function'
+																) {
+																	toast.error(
+																		$i18n.t('Media device access is not available in this browser')
+																	);
+																	return;
+																}
 
+																let stream = await Promise.race([
+																	navigator.mediaDevices.getUserMedia({
+																		audio: true
+																	}),
+																	new Promise<never>((_, reject) =>
+																		setTimeout(
+																			() =>
+																				reject(
+																					new Error('getUserMedia timeout')
+																				),
+																			10000
+																		)
+																	)
+																]);
+																// If the user grants the permission, proceed to show the call overlay
 																if (stream) {
 																	const tracks = stream.getTracks();
 																	tracks.forEach((track) => track.stop());
@@ -2072,7 +2111,9 @@
 																	if (!$TTSWorker) {
 																		await TTSWorker.set(
 																			new KokoroWorker({
-																				dtype: $settings.audio?.tts?.engineConfig?.dtype ?? 'fp32'
+																				dtype:
+																					$settings.audio?.tts?.engineConfig?.dtype ??
+																					'fp32'
 																			})
 																		);
 
@@ -2081,11 +2122,17 @@
 																}
 
 																showCallOverlay.set(true);
-																showControls.set(true);
 															} catch (err) {
-																// If the user denies the permission or an error occurs, show an error message
+																const message =
+																	err instanceof Error ? err.message : `${err ?? ''}`;
 																toast.error(
-																	$i18n.t('Permission denied when accessing media devices')
+																	message === 'getUserMedia timeout'
+																		? $i18n.t(
+																				'Timed out waiting for microphone access'
+																		  )
+																		: $i18n.t(
+																				'Permission denied when accessing media devices'
+																		  )
 																);
 															}
 														}}

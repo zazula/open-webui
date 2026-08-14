@@ -579,6 +579,124 @@ def serialize_output(output: list) -> str:
     return '\n'.join(parts).strip()
 
 
+def _parse_structured_assistant_parts(text: str) -> list[dict] | None:
+    """Parse the custom voice/display/details/tool_calls JSON-array protocol."""
+    if not isinstance(text, str):
+        return None
+
+    stripped = text.strip()
+    if not stripped:
+        return None
+
+    if not stripped.startswith('['):
+        start = stripped.find('[')
+        end = stripped.rfind(']')
+        if start < 0 or end <= start:
+            return None
+        stripped = stripped[start : end + 1]
+
+    try:
+        parsed = json.loads(stripped)
+    except Exception:
+        return None
+
+    if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
+        return None
+
+    return parsed
+
+
+def _structured_tool_call_args(arguments) -> str:
+    if arguments is None:
+        return '{}'
+    if isinstance(arguments, str):
+        return arguments
+    return json.dumps(arguments, ensure_ascii=False)
+
+
+def _extract_structured_part_tool_calls(output: list, handled_call_ids: set[str | None] | None = None) -> list[dict]:
+    """Convert custom structured `type:"tool_calls"` parts into executable OpenAI-style calls.
+
+    This bridges our voice/display JSON-array protocol with Open WebUI's native
+    tool loop. It intentionally does not treat arbitrary assistant text as a
+    tool call: only a parsed JSON array with `{"type": "tool_calls"}` parts is
+    considered, and only pending/in-progress calls are extracted.
+    """
+    handled_call_ids = handled_call_ids or set()
+    extracted_tool_calls: list[dict] = []
+
+    for item in output or []:
+        if item.get('type') != 'message':
+            continue
+
+        content_parts = item.get('content') or []
+        for content_part in content_parts:
+            if not isinstance(content_part, dict) or content_part.get('type') != 'output_text':
+                continue
+
+            text = content_part.get('text', '')
+            structured_parts = _parse_structured_assistant_parts(text)
+            if not structured_parts:
+                continue
+
+            remaining_parts: list[dict] = []
+            changed = False
+
+            for structured_part in structured_parts:
+                if structured_part.get('type') != 'tool_calls':
+                    remaining_parts.append(structured_part)
+                    continue
+
+                pending_calls: list[dict] = []
+                for call in structured_part.get('calls') or []:
+                    if not isinstance(call, dict):
+                        continue
+
+                    status = str(call.get('status', 'pending')).lower()
+                    if status not in {'pending', 'in_progress', 'queued'}:
+                        continue
+
+                    name = call.get('name') or (call.get('function') or {}).get('name')
+                    if not name:
+                        continue
+
+                    call_id = call.get('call_id') or call.get('id') or f'call_{uuid4().hex[:24]}'
+                    if call_id in handled_call_ids:
+                        continue
+
+                    arguments = call.get('arguments')
+                    if arguments is None:
+                        arguments = call.get('parameters')
+
+                    extracted_tool_calls.append(
+                        {
+                            'id': call_id,
+                            'index': len(extracted_tool_calls),
+                            'function': {
+                                'name': name,
+                                'arguments': _structured_tool_call_args(arguments),
+                            },
+                        }
+                    )
+                    pending_calls.append(call)
+
+                # Keep non-executable / completed tool_call parts visible.
+                if pending_calls:
+                    changed = True
+                    leftover_calls = [
+                        call for call in (structured_part.get('calls') or []) if call not in pending_calls
+                    ]
+                    if leftover_calls:
+                        remaining_parts.append({**structured_part, 'calls': leftover_calls})
+                else:
+                    remaining_parts.append(structured_part)
+
+            if changed:
+                content_part['text'] = json.dumps(remaining_parts, ensure_ascii=False, indent=2)
+
+    return extracted_tool_calls
+
+
 def deep_merge(target, source):
     """
     Merge source into target recursively (returning new structure).
@@ -3319,6 +3437,122 @@ def build_response_object(response, response_data):
     return response
 
 
+def _chat_completion_message_output(response_data: dict) -> list:
+    choices = response_data.get('choices') or []
+    if not choices:
+        return []
+
+    message = choices[0].get('message') or {}
+    content = message.get('content') or ''
+    if not content:
+        return []
+
+    response_output = response_data.get('output')
+    if response_output:
+        return response_output
+
+    return [
+        {
+            'type': 'message',
+            'id': output_id('msg'),
+            'status': 'completed',
+            'role': 'assistant',
+            'content': [{'type': 'output_text', 'text': content}],
+        }
+    ]
+
+
+def _has_non_streaming_structured_tool_calls(response_data: dict) -> bool:
+    if not isinstance(response_data, dict) or response_data.get('error'):
+        return False
+
+    choices = response_data.get('choices') or []
+    message = choices[0].get('message') if choices else None
+    if isinstance(message, dict) and message.get('tool_calls'):
+        return True
+
+    output = _chat_completion_message_output(response_data)
+    return bool(_extract_structured_part_tool_calls(output))
+
+
+def _non_streaming_chat_completion_as_streaming_response(response_data: dict) -> StreamingResponse:
+    choices = response_data.get('choices') or []
+    choice = choices[0] if choices else {}
+    message = choice.get('message') or {}
+
+    response_id = response_data.get('id', f'chatcmpl-{uuid4()}')
+    created = response_data.get('created', int(time.time()))
+    model = response_data.get('model', '')
+
+    def chunk(delta: dict, finish_reason=None, usage=None) -> dict:
+        payload = {
+            'id': response_id,
+            'object': 'chat.completion.chunk',
+            'created': created,
+            'model': model,
+            'choices': [
+                {
+                    'index': choice.get('index', 0),
+                    'delta': delta,
+                    'finish_reason': finish_reason,
+                }
+            ],
+        }
+        if usage:
+            payload['usage'] = usage
+        return payload
+
+    async def body_iterator():
+        yield f"data: {json.dumps(chunk({'role': message.get('role', 'assistant')}))}\n\n".encode()
+
+        reasoning = message.get('reasoning_content') or message.get('reasoning')
+        if reasoning:
+            yield f"data: {json.dumps(chunk({'reasoning': reasoning}))}\n\n".encode()
+
+        content = message.get('content')
+        if content:
+            yield f"data: {json.dumps(chunk({'content': content}))}\n\n".encode()
+
+        tool_calls = message.get('tool_calls') or []
+        if tool_calls:
+            delta_tool_calls = []
+            for index, tool_call in enumerate(tool_calls):
+                function = tool_call.get('function') or {}
+                delta_tool_calls.append(
+                    {
+                        'index': index,
+                        'id': tool_call.get('id', ''),
+                        'type': tool_call.get('type', 'function'),
+                        'function': {
+                            'name': function.get('name', ''),
+                            'arguments': function.get('arguments', ''),
+                        },
+                    }
+                )
+            yield f"data: {json.dumps(chunk({'tool_calls': delta_tool_calls}))}\n\n".encode()
+
+        yield f"data: {json.dumps(chunk({}, choice.get('finish_reason') or 'stop'))}\n\n".encode()
+
+        usage = response_data.get('usage')
+        if usage:
+            usage_chunk = {
+                'id': response_id,
+                'object': 'chat.completion.chunk',
+                'created': created,
+                'model': model,
+                'choices': [],
+                'usage': usage,
+            }
+            yield f"data: {json.dumps(usage_chunk)}\n\n".encode()
+
+        yield b'data: [DONE]\n\n'
+
+    return StreamingResponse(
+        body_iterator(),
+        media_type='text/event-stream',
+    )
+
+
 async def get_system_oauth_token(request, user):
     """Get the system OAuth token for a user.
 
@@ -4774,11 +5008,33 @@ async def streaming_chat_response_handler(response, ctx):
                     if response_tool_calls:
                         tool_calls.append(_split_tool_calls(response_tool_calls))
 
-                    # Responses API path: extract function_call items from output
+                    # Text-structured protocol path: models following the
+                    # voice/display JSON-array prompt may emit
+                    # {"type":"tool_calls"} as text even in native FC mode.
+                    # Bridge those parts into the same tool loop.
                     if not response_tool_calls and output:
                         # Collect call_ids that already have results,
                         # including those from prior_output so we don't
                         # re-process tool calls from a previous turn.
+                        handled_call_ids = {
+                            item.get('call_id')
+                            for item in (prior_output + output)
+                            if item.get('type') == 'function_call_output'
+                        }
+
+                        structured_part_tool_calls = _extract_structured_part_tool_calls(
+                            output,
+                            handled_call_ids,
+                        )
+                        if structured_part_tool_calls:
+                            log.info(
+                                'Bridging %d structured assistant tool_call(s) into native tool loop',
+                                len(structured_part_tool_calls),
+                            )
+                            tool_calls.append(_split_tool_calls(structured_part_tool_calls))
+
+                    # Responses API path: extract function_call items from output
+                    if not response_tool_calls and output:
                         handled_call_ids = {
                             item.get('call_id')
                             for item in (prior_output + output)
@@ -5588,6 +5844,13 @@ async def streaming_chat_response_handler(response, ctx):
 async def process_chat_response(response, ctx):
     # Non-streaming response
     if not isinstance(response, StreamingResponse):
+        _, response_data = get_response_data(response)
+        if ctx.get('event_emitter') and _has_non_streaming_structured_tool_calls(response_data):
+            log.info('Bridging non-streaming structured assistant tool_call(s) into native tool loop')
+            return await streaming_chat_response_handler(
+                _non_streaming_chat_completion_as_streaming_response(response_data),
+                ctx,
+            )
         return await non_streaming_chat_response_handler(response, ctx)
 
     # Non standard response

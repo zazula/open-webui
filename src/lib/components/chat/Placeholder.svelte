@@ -33,7 +33,9 @@
 	const i18n = getContext('i18n');
 
 	export let createMessagePair: Function;
+	export let submitPrompt: Function = () => {};
 	export let stopResponse: Function;
+	export let eventTarget: EventTarget;
 
 	export let autoScroll = false;
 
@@ -228,7 +230,9 @@
 					bind:dragged
 					{pendingOAuthTools}
 					{toolServers}
+					{submitPrompt}
 					{stopResponse}
+					{eventTarget}
 					{createMessagePair}
 					placeholder={$i18n.t('How can I help you today?')}
 					{onChange}

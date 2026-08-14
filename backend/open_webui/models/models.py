@@ -436,6 +436,19 @@ class ModelsTable:
         except Exception:
             return None
 
+    async def get_active_model_by_name(
+        self, name: str, db: AsyncSession | None = None
+    ) -> ModelModel | None:
+        try:
+            async with get_async_db_context(db) as db:
+                result = await db.execute(
+                    select(Model).filter(Model.name == name, Model.is_active == True)
+                )
+                model = result.scalars().first()
+                return await self._to_model_model(model, db=db) if model else None
+        except Exception:
+            return None
+
     async def get_models_by_ids(self, ids: list[str], db: AsyncSession | None = None) -> list[ModelModel]:
         try:
             async with get_async_db_context(db) as db:

@@ -12,6 +12,8 @@
 
 	import { get, type Unsubscriber, type Writable } from 'svelte/store';
 	import type { i18n as i18nType } from 'i18next';
+	import DOMPurify from 'dompurify';
+	import { marked } from 'marked';
 	import { WEBUI_BASE_URL } from '$lib/constants';
 	import equal from 'fast-deep-equal';
 
@@ -62,13 +64,27 @@
 		sanitizeHistory,
 		getPromptVariables,
 		processDetails,
+		processResponseContent,
 		removeAllDetails,
 		getCodeBlockContents,
 		isYoutubeUrl,
-		displayFileHandler
+		displayFileHandler,
+		sanitizeSvg
 	} from '$lib/utils';
-	import { AudioQueue } from '$lib/utils/audio';
-	import { planVoiceProtocolContent } from '$lib/utils/voiceProtocol';
+	import {
+		AudioQueue,
+		getAudioSupportSnapshot,
+		reportAudioDebug,
+		summarizeAudioBlob,
+		summarizeAudioResponse
+	} from '$lib/utils/audio';
+	import { runResponseAutoplayAttempt } from '$lib/utils/responseAutoplay';
+	import { getReadySpeechChunk as getReadySpeechChunkFromText } from '$lib/utils/ttsChunking';
+	import {
+		planResponseOutputChannels,
+		planVoiceProtocolContent,
+		type VoiceProtocolPlan
+	} from '$lib/utils/voiceProtocol';
 
 	import {
 		archiveChatById,
@@ -83,6 +99,7 @@
 		updateChatFolderIdById
 	} from '$lib/apis/chats';
 	import { generateOpenAIChatCompletion } from '$lib/apis/openai';
+	import { synthesizeOpenAISpeech } from '$lib/apis/audio';
 	import { processWeb, processWebSearch, processYoutubeVideo } from '$lib/apis/retrieval';
 	import { getAndUpdateUserLocation, getUserSettings } from '$lib/apis/users';
 	import {
@@ -117,6 +134,18 @@
 	import { getBanners } from '$lib/apis/configs';
 
 	export let chatIdProp = '';
+
+	const getSpeechTextFromChannelPlan = (
+		plan: VoiceProtocolPlan | null | undefined,
+		fallback = ''
+	) => {
+		if (!plan) return fallback;
+		if (plan.hasStructuredContent) return plan.voiceText ?? '';
+		return plan.voiceText || plan.displayText || fallback;
+	};
+
+	const getResponseOutputChannelPlan = (output: unknown) =>
+		planResponseOutputChannels(output, $settings?.responseOutputChannel ?? 'both');
 
 	let loading = true;
 
@@ -348,7 +377,7 @@
 			if (model?.info?.meta?.toolIds) {
 				const defaultIds = [
 					...new Set(
-						[...(model?.info?.meta?.toolIds ?? [])].filter((id) => $tools.find((t) => t.id === id))
+						[...(model?.info?.meta?.toolIds ?? [])].filter((id) => ($tools ?? []).find((t) => t.id === id))
 					)
 				];
 
@@ -356,7 +385,7 @@
 				const unauthed = [];
 				const authed = [];
 				for (const id of defaultIds) {
-					const tool = $tools.find((t) => t.id === id);
+					const tool = ($tools ?? []).find((t) => t.id === id);
 					if (tool && tool.authenticated === false) {
 						const parts = id.split(':');
 						const serverId = parts.at(-1) ?? id;
@@ -763,6 +792,210 @@
 		} catch {}
 	};
 
+	const reportAutoplayDebug = (
+		stage: string,
+		messageId: string,
+		detail: Record<string, unknown> = {}
+	) => {
+		const payload = {
+			messageId,
+			responseAutoPlayback: $settings?.responseAutoPlayback ?? false,
+			showCallOverlay: $showCallOverlay,
+			responseOutputChannel: $settings?.responseOutputChannel ?? 'both',
+			...detail
+		};
+
+		console.debug(`[Chat:${stage}]`, payload);
+		reportAudioDebug({
+			stage: `tts:${stage}`,
+			id: messageId,
+			detail: payload
+		});
+	};
+
+	const getResponseVoiceId = (message: { model?: string } | null = null) => {
+		const model = message?.model ? $models.find((m) => m.id === message.model) : null;
+		return (
+			model?.info?.meta?.tts?.voice ??
+			($settings?.audio?.tts?.defaultVoice === $config?.audio?.tts?.voice
+				? ($settings?.audio?.tts?.voice ?? $config?.audio?.tts?.voice)
+				: $config?.audio?.tts?.voice)
+		);
+	};
+
+	const synthesizeAndQueueAutoplay = async (
+		messageId: string,
+		voiceText: string,
+		message: { model?: string } | null = null
+	) => {
+		const content = removeAllDetails(voiceText ?? '').trim();
+		if (!content) {
+			reportAutoplayDebug('autoplay:direct-empty', messageId);
+			return false;
+		}
+
+		const parts = getMessageContentParts(content, $config?.audio?.tts?.split_on ?? 'punctuation');
+		if (!parts.length) {
+			reportAutoplayDebug('autoplay:direct-no-parts', messageId, { contentLength: content.length });
+			return false;
+		}
+
+		const voiceId = getResponseVoiceId(message) ?? 'alloy';
+		$audioQueue?.setId(messageId);
+		$audioQueue?.setPlaybackRate($settings.audio?.tts?.playbackRate ?? 1);
+
+		reportAutoplayDebug('autoplay:direct-start', messageId, {
+			engine: $config?.audio?.tts?.engine,
+			voiceId,
+			parts: parts.length,
+			contentLength: content.length
+		});
+
+		if ($config?.audio?.tts?.engine === '') {
+			const browserSpeechContent = parts.join(' ').trim();
+			const utterance = new SpeechSynthesisUtterance(browserSpeechContent);
+			utterance.rate = $settings.audio?.tts?.playbackRate ?? 1;
+			const voice = speechSynthesis.getVoices().find((v) => v.voiceURI === voiceId);
+			if (voice) {
+				utterance.voice = voice;
+			}
+			speechSynthesis.cancel();
+			speechSynthesis.speak(utterance);
+			reportAutoplayDebug('autoplay:direct-browser-speech', messageId, {
+				contentLength: browserSpeechContent.length,
+				speechContentSanitized: true
+			});
+			return true;
+		}
+
+		let enqueued = false;
+		for (const sentence of parts) {
+			const res = await synthesizeOpenAISpeech(localStorage.token, voiceId, sentence).catch(
+				(error) => {
+					console.error(error);
+					reportAutoplayDebug('autoplay:direct-synthesis-error', messageId, {
+						voiceId,
+						sentenceLength: sentence.length,
+						error: String(error)
+					});
+					return null;
+				}
+			);
+
+			if (!res) {
+				continue;
+			}
+
+			reportAudioDebug({
+				stage: 'tts:autoplay:direct-response',
+				id: messageId,
+				detail: {
+					messageId,
+					voiceId,
+					sentenceLength: sentence.length,
+					...summarizeAudioResponse(res),
+					support: getAudioSupportSnapshot(res.headers.get('content-type'))
+				}
+			});
+			const blob = await res.blob();
+			const url = URL.createObjectURL(blob);
+			reportAudioDebug({
+				stage: 'tts:autoplay:direct-blob',
+				id: messageId,
+				detail: {
+					messageId,
+					voiceId,
+					sentenceLength: sentence.length,
+					...(await summarizeAudioBlob(blob, res.headers.get('content-type')))
+				}
+			});
+			$audioQueue?.enqueue(url);
+			enqueued = true;
+		}
+
+		reportAutoplayDebug('autoplay:direct-result', messageId, { enqueued });
+		return enqueued;
+	};
+
+	const triggerResponseAutoplay = async (
+		messageId: string,
+		voiceText: string | null = null,
+		message: { model?: string } | null = null,
+		attempts = 8
+	) => {
+		if (voiceText?.trim()) {
+			return synthesizeAndQueueAutoplay(messageId, voiceText, message);
+		}
+
+		for (let attempt = 0; attempt < attempts; attempt += 1) {
+			await tick();
+
+			const button = document.getElementById(
+				`speak-button-${messageId}`
+			) as HTMLButtonElement | null;
+			if (button) {
+				reportAutoplayDebug('autoplay:button-found', messageId, {
+					attempt: attempt + 1,
+					disabled: button.disabled
+				});
+				button.click();
+				return true;
+			}
+
+			reportAutoplayDebug('autoplay:button-missing', messageId, {
+				attempt: attempt + 1
+			});
+
+			await new Promise<void>((resolve) => {
+				requestAnimationFrame(() => {
+					requestAnimationFrame(() => resolve());
+				});
+			});
+		}
+
+		return false;
+	};
+
+	const triggerGuardedResponseAutoplay = async (
+		message: {
+			id: string;
+			model?: string;
+			autoplayVoiceStreamingPending?: boolean;
+			autoplayVoiceStreamingDeliveredText?: string;
+			autoplayVoiceStreamingQueuedText?: string;
+		},
+		voiceText: string,
+		{
+			triggerStage,
+			resultStage,
+			done,
+			displayTextLength = 0
+		}: {
+			triggerStage: string;
+			resultStage: string;
+			done: boolean;
+			displayTextLength?: number;
+		}
+	) => {
+		const result = await runResponseAutoplayAttempt(message, voiceText, async (pendingVoiceText) => {
+			reportAutoplayDebug(triggerStage, message.id, {
+				done,
+				voiceTextLength: pendingVoiceText.length,
+				displayTextLength
+			});
+			return triggerResponseAutoplay(message.id, pendingVoiceText, message);
+		});
+
+		if (result.attempted) {
+			reportAutoplayDebug(resultStage, message.id, {
+				done,
+				triggered: result.triggered
+			});
+		}
+
+		return result.triggered;
+	};
+
 	onMount(() => {
 		loading = true;
 		console.log('mounted');
@@ -821,7 +1054,6 @@
 			}
 
 			if (!value) {
-				showCallOverlay.set(false);
 				showArtifacts.set(false);
 				showEmbeds.set(false);
 			}
@@ -1097,47 +1329,116 @@
 
 	$: onHistoryChange(history);
 
+	const buildArtifactIframeDocument = (body: string, css = '', js = '') => `<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<${''}style>
+		:root {
+			color-scheme: light;
+		}
+
+		html, body {
+			margin: 0;
+			padding: 0;
+			background: white;
+			color: #111827;
+			font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+		}
+
+		body {
+			padding: 16px;
+			line-height: 1.5;
+		}
+
+		pre {
+			white-space: pre-wrap;
+			overflow-wrap: anywhere;
+		}
+
+		${css}
+	</${''}style>
+</head>
+<body>
+	${body}
+	<${''}script>
+		${js}
+	</${''}script>
+</body>
+</html>`;
+
+	const renderMarkdownArtifactDocument = (markdown: string) => {
+		const html = DOMPurify.sanitize(
+			marked.parse(processResponseContent(markdown), { async: false }) as string
+		);
+		return buildArtifactIframeDocument(
+			`<article class="markdown-body">${html}</article>`,
+			`
+				.markdown-body {
+					max-width: 900px;
+					margin: 0 auto;
+				}
+
+				.markdown-body pre {
+					padding: 12px;
+					background: #f3f4f6;
+					border-radius: 10px;
+					overflow: auto;
+				}
+
+				.markdown-body code {
+					font-family: ui-monospace, SFMono-Regular, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+				}
+
+				.markdown-body table {
+					border-collapse: collapse;
+				}
+
+				.markdown-body th,
+				.markdown-body td {
+					padding: 6px 10px;
+					border: 1px solid #d1d5db;
+				}
+			`
+		);
+	};
+
+	const getArtifactSourceContent = (message) => {
+		const responseChannelPlan =
+			message?.responseChannelPlan ??
+			planVoiceProtocolContent(message?.content, $settings?.responseOutputChannel ?? 'both');
+
+		return processDetails(responseChannelPlan.displayText ?? '');
+	};
+
 	const getContents = () => {
 		const messages = history ? createMessagesList(history, history.currentId) : [];
 		let contents = [];
 		messages.forEach((message) => {
-			if (message?.role !== 'user' && message?.content) {
-				const { codeBlocks: codeBlocks, htmlGroups: htmlGroups } = getCodeBlockContents(
-					message.content
-				);
+			if (message?.role !== 'user') {
+				const artifactSourceContent = getArtifactSourceContent(message);
+				if (!artifactSourceContent) {
+					return;
+				}
+
+				const { codeBlocks: codeBlocks, htmlGroups: htmlGroups } =
+					getCodeBlockContents(artifactSourceContent);
 
 				if (htmlGroups && htmlGroups.length > 0) {
 					htmlGroups.forEach((group) => {
-						const renderedContent = `
-                        <!DOCTYPE html>
-                        <html lang="en">
-                        <head>
-                            <meta charset="UTF-8">
-                            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-							<${''}style>
-								body {
-									background-color: white; /* Ensure the iframe has a white background */
-								}
-
-								${group.css}
-							</${''}style>
-                        </head>
-                        <body>
-                            ${group.html}
-
-							<${''}script>
-                            	${group.js}
-							</${''}script>
-                        </body>
-                        </html>
-                    `;
+						const renderedContent = buildArtifactIframeDocument(group.html, group.css, group.js);
 						contents = [...contents, { type: 'iframe', content: renderedContent }];
 					});
 				} else {
-					// Check for SVG content
 					for (const block of codeBlocks) {
 						if (block.lang === 'svg' || (block.lang === 'xml' && block.code.includes('<svg'))) {
-							contents = [...contents, { type: 'svg', content: block.code }];
+							contents = [...contents, { type: 'svg', content: sanitizeSvg(block.code) }];
+						} else if (['markdown', 'md', 'mdx'].includes(block.lang)) {
+							contents = [
+								...contents,
+								{ type: 'iframe', content: renderMarkdownArtifactDocument(block.code) }
+							];
 						}
 					}
 				}
@@ -1325,7 +1626,6 @@
 
 		if ($page.url.searchParams.get('call') === 'true') {
 			showCallOverlay.set(true);
-			showControls.set(true);
 		}
 
 		// Consume one-shot desktop event (e.g. Spotlight query, call shortcut)
@@ -1339,7 +1639,6 @@
 				// which runs as a pending microtask after this function.
 				setTimeout(() => {
 					showCallOverlay.set(true);
-					showControls.set(true);
 				}, 0);
 			} else if (event.type === 'query') {
 				const query = event.data?.query;
@@ -1782,62 +2081,9 @@
 		splitOn = 'punctuation',
 		isFinal = false
 	) => {
-		const fallbackChunkLength = splitOn === 'paragraphs' ? 120 : 10;
 		const text =
 			typeof content === 'string' ? removeAllDetails(content).trim() : removeAllDetails('').trim();
-		if (!text) {
-			return '';
-		}
-
-		if (typeof message.ttsOffset !== 'number' || Number.isNaN(message.ttsOffset)) {
-			message.ttsOffset = 0;
-		}
-
-		if (message.ttsOffset >= text.length) {
-			return '';
-		}
-
-		const start = message.ttsOffset;
-		const findBoundary = () => {
-			for (let idx = start; idx < text.length; idx += 1) {
-				const ch = text[idx];
-				if (splitOn === 'paragraphs' && ch === '\n') {
-					return idx + 1;
-				}
-				if (
-					splitOn === 'punctuation' &&
-					(ch === '.' || ch === '!' || ch === '?' || ch === '…' || ch === '\n')
-				) {
-					return idx + 1;
-				}
-			}
-			return -1;
-		};
-
-		const boundaryIndex = findBoundary();
-		let nextOffset = text.length;
-		let chunk = '';
-
-		if (boundaryIndex !== -1) {
-			chunk = text.slice(start, boundaryIndex);
-			nextOffset = boundaryIndex;
-		} else {
-			const desiredOffset = Math.min(text.length, start + fallbackChunkLength);
-			nextOffset = desiredOffset;
-
-			if (!isFinal && desiredOffset < text.length) {
-				const boundaryFallback = text.lastIndexOf(' ', desiredOffset);
-				if (boundaryFallback > start) {
-					nextOffset = boundaryFallback + 1;
-				}
-			}
-
-			chunk = text.slice(start, nextOffset);
-		}
-
-		const safeChunk = chunk.trim();
-		message.ttsOffset = nextOffset;
-		return safeChunk;
+		return getReadySpeechChunkFromText(text, message, splitOn, isFinal);
 	};
 
 	const dispatchMessageSpeechChunk = (message, id, chunk) => {
@@ -1862,6 +2108,36 @@
 		// Store raw OR-aligned output items from backend
 		if (output) {
 			message.output = normalizeOutputItems(output, done === true);
+			const outputChannelPlan = getResponseOutputChannelPlan(message.output);
+
+			if (outputChannelPlan) {
+				message.responseChannelPlan = outputChannelPlan;
+
+				if (
+					$settings?.responseAutoPlayback &&
+					!$showCallOverlay &&
+					outputChannelPlan.voiceText
+				) {
+					await triggerGuardedResponseAutoplay(message, outputChannelPlan.voiceText, {
+						triggerStage: 'autoplay:trigger-on-streaming-output-voice',
+						resultStage: 'autoplay:streaming-output-trigger-result',
+						done: done === true,
+						displayTextLength: outputChannelPlan.displayText?.length ?? 0
+					});
+				}
+
+				if ($showCallOverlay) {
+					dispatchMessageSpeechChunk(
+						message,
+						message.id,
+						getReadySpeechChunk(
+							getSpeechTextFromChannelPlan(outputChannelPlan),
+							message,
+							$config?.audio?.tts?.split_on ?? 'punctuation'
+						)
+					);
+				}
+			}
 		}
 
 		if (error) {
@@ -1873,9 +2149,12 @@
 		}
 
 		if (choices) {
-			if (choices[0]?.message?.content) {
+			if (choices[0]?.message?.content && !Array.isArray(choices[0]?.message?.content)) {
 				// Non-stream response
 				message.content += choices[0]?.message?.content;
+			} else if (Array.isArray(choices[0]?.message?.content)) {
+				// Structured response payload from a future part-based emitter
+				message.content = choices[0]?.message?.content;
 			} else {
 				// Stream response
 				let value = choices[0]?.delta?.content ?? '';
@@ -1887,6 +2166,35 @@
 						message.content,
 						$settings?.responseOutputChannel ?? 'both'
 					);
+					const streamingPlan = message.responseChannelPlan;
+
+					if (
+						$settings?.responseAutoPlayback &&
+						!$showCallOverlay &&
+						streamingPlan?.voiceText &&
+						!message.autoplayVoiceDeferredLogged
+					) {
+						message.autoplayVoiceDeferredLogged = true;
+						reportAutoplayDebug('autoplay:voice-ready-before-done', message.id, {
+							done: false,
+							voiceTextLength: streamingPlan.voiceText.length,
+							displayTextLength: streamingPlan.displayText?.length ?? 0,
+							contentPreview: streamingPlan.voiceText.slice(0, 160)
+						});
+					}
+
+					if (
+						$settings?.responseAutoPlayback &&
+						!$showCallOverlay &&
+						streamingPlan?.voiceText
+					) {
+						await triggerGuardedResponseAutoplay(message, streamingPlan.voiceText, {
+							triggerStage: 'autoplay:trigger-on-streaming-voice',
+							resultStage: 'autoplay:streaming-trigger-result',
+							done: false,
+							displayTextLength: streamingPlan.displayText?.length ?? 0
+						});
+					}
 
 					if (navigator.vibrate && ($settings?.hapticFeedback ?? false)) {
 						navigator.vibrate(5);
@@ -1894,15 +2202,11 @@
 
 					// Emit chat event for TTS (only when call overlay is active)
 					if ($showCallOverlay) {
-						const streamingPlan = planVoiceProtocolContent(
-							message.content,
-							$settings?.responseOutputChannel ?? 'both'
-						);
 						dispatchMessageSpeechChunk(
 							message,
 							message.id,
 							getReadySpeechChunk(
-								streamingPlan.voiceText ?? streamingPlan.displayText ?? '',
+								getSpeechTextFromChannelPlan(streamingPlan),
 								message,
 								$config?.audio?.tts?.split_on ?? 'punctuation'
 							)
@@ -1915,10 +2219,12 @@
 		if (content) {
 			// REALTIME_CHAT_SAVE is disabled
 			message.content = content;
-			const responseChannelPlan = planVoiceProtocolContent(
-				message.content,
-				$settings?.responseOutputChannel ?? 'both'
-			);
+			const responseChannelPlan =
+				getResponseOutputChannelPlan(message.output) ??
+				planVoiceProtocolContent(
+					message.content,
+					$settings?.responseOutputChannel ?? 'both'
+				);
 			message.responseChannelPlan = responseChannelPlan;
 
 			if (navigator.vibrate && ($settings?.hapticFeedback ?? false)) {
@@ -1931,7 +2237,7 @@
 					message,
 					message.id,
 					getReadySpeechChunk(
-						responseChannelPlan.voiceText ?? responseChannelPlan.displayText ?? message.content,
+						getSpeechTextFromChannelPlan(responseChannelPlan, message.content),
 						message,
 						$config?.audio?.tts?.split_on ?? 'punctuation'
 					)
@@ -1955,19 +2261,29 @@
 			if (message.output) {
 				message.output = normalizeOutputItems(message.output, true);
 			}
-			const responseChannelPlan = planVoiceProtocolContent(
-				message.content,
-				$settings?.responseOutputChannel ?? 'both'
-			);
+			const responseChannelPlan =
+				getResponseOutputChannelPlan(message.output) ??
+				planVoiceProtocolContent(
+					message.content,
+					$settings?.responseOutputChannel ?? 'both'
+				);
 			message.responseChannelPlan = responseChannelPlan;
 
 			if ($settings.responseAutoCopy) {
 				copyToClipboard(responseChannelPlan.displayText ?? responseChannelPlan.voiceText ?? '');
 			}
 
-			if ($settings.responseAutoPlayback && !$showCallOverlay && responseChannelPlan.voiceText) {
-				await tick();
-				document.getElementById(`speak-button-${message.id}`)?.click();
+			if (
+				$settings.responseAutoPlayback &&
+				!$showCallOverlay &&
+				responseChannelPlan.voiceText
+			) {
+				await triggerGuardedResponseAutoplay(message, responseChannelPlan.voiceText, {
+					triggerStage: 'autoplay:trigger-on-done',
+					resultStage: 'autoplay:trigger-result',
+					done: true,
+					displayTextLength: responseChannelPlan.displayText?.length ?? 0
+				});
 			}
 
 			// Emit chat event for TTS (only when call overlay is active)
@@ -1975,7 +2291,7 @@
 				let finalizedChunk = null;
 				while (
 					(finalizedChunk = getReadySpeechChunk(
-						responseChannelPlan.voiceText ?? responseChannelPlan.displayText ?? message.content,
+						getSpeechTextFromChannelPlan(responseChannelPlan, message.content),
 						message,
 						$config?.audio?.tts?.split_on ?? 'punctuation',
 						true
@@ -3243,11 +3559,15 @@
 									bind:atSelectedModel
 									bind:showCommands
 									bind:dragged
+									chatId={$chatId}
+									modelId={selectedModelIds?.at(0) ?? null}
 									toolServers={$toolServers}
 									{generating}
 									{stopResponse}
+									submitPrompt={submitHandler}
 									{createMessagePair}
 									{onUpload}
+									{eventTarget}
 									messageQueue={$chatRequestQueues[$chatId] ?? []}
 									{chatTasks}
 									onQueueSendNow={async (id) => {
@@ -3326,7 +3646,9 @@
 									bind:dragged
 									{pendingOAuthTools}
 									toolServers={$toolServers}
+									submitPrompt={submitHandler}
 									{stopResponse}
+									{eventTarget}
 									{createMessagePair}
 									{onSelect}
 									{onUpload}

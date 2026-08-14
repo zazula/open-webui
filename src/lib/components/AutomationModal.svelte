@@ -26,6 +26,7 @@
 	let prompt = '';
 	let model_id = '';
 	let is_active = true;
+	let reuse_chat = true;
 
 	let loading = false;
 
@@ -51,7 +52,8 @@
 				data: {
 					prompt: prompt.trim(),
 					model_id: model_id.trim(),
-					rrule: scheduleDropdown.buildRrule()
+					rrule: scheduleDropdown.buildRrule(),
+					reuse_chat
 				},
 				is_active
 			};
@@ -80,6 +82,7 @@
 			prompt = automation.data.prompt;
 			model_id = automation.data.model_id;
 			is_active = automation.is_active;
+			reuse_chat = automation.data.reuse_chat !== false;
 			if (scheduleDropdown) {
 				scheduleDropdown.parseRrule(automation.data.rrule);
 			}
@@ -88,6 +91,7 @@
 			prompt = '';
 			model_id = '';
 			is_active = true;
+			reuse_chat = true;
 		}
 	};
 
@@ -132,6 +136,15 @@
 				<ScheduleDropdown bind:this={scheduleDropdown} side="top" align="start" />
 
 				<ModelDropdown bind:model_id side="top" align="start" />
+
+				<select
+					class="text-xs bg-transparent border border-gray-200 dark:border-gray-800 rounded-full px-2.5 py-1 outline-hidden"
+					bind:value={reuse_chat}
+					aria-label={$i18n.t('Run output')}
+				>
+					<option value={true}>{$i18n.t('Same chat')}</option>
+					<option value={false}>{$i18n.t('New chat each run')}</option>
+				</select>
 			</div>
 
 			<div class="flex items-center gap-2 shrink-0">

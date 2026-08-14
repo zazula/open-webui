@@ -346,6 +346,138 @@ async def _set_terminal_cwd(app, server_id: str, user, cwd: str, chat_id: str) -
         log.warning(f'Failed to set terminal CWD: {e}')
 
 
+async def _create_automation_chat(
+    automation: AutomationModel,
+    prompt: str,
+    model_id: str,
+    user_msg_id: str,
+    assistant_msg_id: str,
+):
+    chat_id = str(uuid4())
+    chat = await Chats.insert_new_chat(
+        chat_id,
+        automation.user_id,
+        ChatForm(
+            chat={
+                'title': automation.name,
+                'models': [model_id],
+                'history': {
+                    'currentId': assistant_msg_id,
+                    'messages': {
+                        user_msg_id: {
+                            'id': user_msg_id,
+                            'parentId': None,
+                            'role': 'user',
+                            'content': prompt,
+                            'childrenIds': [assistant_msg_id],
+                            'timestamp': int(time.time()),
+                            'models': [model_id],
+                        },
+                        assistant_msg_id: {
+                            'id': assistant_msg_id,
+                            'parentId': user_msg_id,
+                            'role': 'assistant',
+                            'content': '',
+                            'done': False,
+                            'model': model_id,
+                            'childrenIds': [],
+                            'timestamp': int(time.time()),
+                        },
+                    },
+                },
+                'messages': [
+                    {'role': 'user', 'content': prompt},
+                ],
+                'meta': {'automation_id': automation.id},
+            }
+        ),
+    )
+    return chat
+
+
+async def _append_automation_chat(
+    automation: AutomationModel,
+    prompt: str,
+    model_id: str,
+    user_msg_id: str,
+    assistant_msg_id: str,
+):
+    latest_run = await AutomationRuns.get_latest(automation.id)
+    if not latest_run or not latest_run.chat_id:
+        return None
+
+    chat = await Chats.get_chat_by_id(latest_run.chat_id)
+    if not chat or chat.user_id != automation.user_id:
+        return None
+
+    chat_payload = chat.chat or {}
+    history = chat_payload.setdefault('history', {})
+    messages = history.setdefault('messages', {})
+    parent_id = history.get('currentId')
+
+    if parent_id and parent_id in messages:
+        parent_message = messages[parent_id]
+        parent_children = parent_message.setdefault('childrenIds', [])
+        if user_msg_id not in parent_children:
+            parent_children.append(user_msg_id)
+
+    now = int(time.time())
+    messages[user_msg_id] = {
+        'id': user_msg_id,
+        'parentId': parent_id,
+        'role': 'user',
+        'content': prompt,
+        'childrenIds': [assistant_msg_id],
+        'timestamp': now,
+        'models': [model_id],
+    }
+    messages[assistant_msg_id] = {
+        'id': assistant_msg_id,
+        'parentId': user_msg_id,
+        'role': 'assistant',
+        'content': '',
+        'done': False,
+        'model': model_id,
+        'childrenIds': [],
+        'timestamp': now,
+    }
+    history['currentId'] = assistant_msg_id
+    chat_payload['history'] = history
+    chat_payload.setdefault('messages', []).append({'role': 'user', 'content': prompt})
+    chat_payload.setdefault('meta', {})['automation_id'] = automation.id
+
+    updated = await Chats.update_chat_by_id(chat.id, chat_payload)
+    if not updated:
+        return None
+
+    try:
+        from open_webui.models.chat_messages import ChatMessages
+
+        if parent_id and parent_id in messages:
+            await ChatMessages.upsert_message(
+                message_id=parent_id,
+                chat_id=chat.id,
+                user_id=automation.user_id,
+                data=messages[parent_id],
+            )
+        await ChatMessages.upsert_message(
+            message_id=user_msg_id,
+            chat_id=chat.id,
+            user_id=automation.user_id,
+            data=messages[user_msg_id],
+        )
+        await ChatMessages.upsert_message(
+            message_id=assistant_msg_id,
+            chat_id=chat.id,
+            user_id=automation.user_id,
+            data=messages[assistant_msg_id],
+        )
+    except Exception as e:
+        log.warning(f'Failed to dual-write reused automation chat messages: {e}')
+
+    return updated
+
+
 async def execute_automation(app, automation: AutomationModel) -> None:
     """Execute an automation through the full chat completion pipeline.
 
@@ -367,45 +499,14 @@ async def execute_automation(app, automation: AutomationModel) -> None:
         user_msg_id = str(uuid4())
         assistant_msg_id = str(uuid4())
 
-        chat_id = str(uuid4())
-        chat = await Chats.insert_new_chat(
-            chat_id,
-            automation.user_id,
-            ChatForm(
-                chat={
-                    'title': automation.name,
-                    'models': [model_id],
-                    'history': {
-                        'currentId': assistant_msg_id,
-                        'messages': {
-                            user_msg_id: {
-                                'id': user_msg_id,
-                                'parentId': None,
-                                'role': 'user',
-                                'content': prompt,
-                                'childrenIds': [assistant_msg_id],
-                                'timestamp': int(time.time()),
-                                'models': [model_id],
-                            },
-                            assistant_msg_id: {
-                                'id': assistant_msg_id,
-                                'parentId': user_msg_id,
-                                'role': 'assistant',
-                                'content': '',
-                                'done': False,
-                                'model': model_id,
-                                'childrenIds': [],
-                                'timestamp': int(time.time()),
-                            },
-                        },
-                    },
-                    'messages': [
-                        {'role': 'user', 'content': prompt},
-                    ],
-                    'meta': {'automation_id': automation.id},
-                }
-            ),
+        reuse_chat = automation.data.get('reuse_chat', True) is not False
+        chat = (
+            await _append_automation_chat(automation, prompt, model_id, user_msg_id, assistant_msg_id)
+            if reuse_chat
+            else None
         )
+        if not chat:
+            chat = await _create_automation_chat(automation, prompt, model_id, user_msg_id, assistant_msg_id)
 
         if not chat:
             await _record_run(automation.id, 'error', error='Failed to create chat')
@@ -439,7 +540,7 @@ async def execute_automation(app, automation: AutomationModel) -> None:
             'stream': True,
             'chat_id': chat.id,
             'id': assistant_msg_id,
-            'parent_id': None,  # Root message (chat already created above)
+            'parent_id': None,
             'user_message': {
                 'id': user_msg_id,
                 'parentId': None,
@@ -457,6 +558,15 @@ async def execute_automation(app, automation: AutomationModel) -> None:
             form_data['filter_ids'] = filter_ids
         if terminal_id:
             form_data['terminal_id'] = terminal_id
+
+        persisted_user_message = (
+            (chat.chat or {}).get('history', {}).get('messages', {}).get(user_msg_id, {})
+            if getattr(chat, 'chat', None)
+            else {}
+        )
+        parent_id = persisted_user_message.get('parentId')
+        form_data['parent_id'] = parent_id
+        form_data['user_message']['parentId'] = parent_id
 
         # Call the full chat completion pipeline (same as POST /api/chat/completions).
         # The handler reference is stored on app.state to avoid circular imports.

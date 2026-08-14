@@ -68,9 +68,11 @@
 				wakeLock = await navigator.wakeLock.request('screen');
 				console.log('Wake Lock acquired');
 
-				wakeLock.addEventListener('release', () => {
-					console.log('Wake Lock released');
-				});
+				if (wakeLock && typeof wakeLock.addEventListener === 'function') {
+					wakeLock.addEventListener('release', () => {
+						console.log('Wake Lock released');
+					});
+				}
 			} catch (err) {
 				console.log('Wake Lock request failed:', err);
 			}
@@ -108,13 +110,13 @@
 	let autoMuteOnSilence = true;
 	$: settingsSttEngine = $settings?.audio?.stt?.engine ?? '';
 	$: configSttEngine = $config?.audio?.stt?.engine ?? '';
-	$: effectiveSttEngine = configSttEngine === 'web' ? 'web' : settingsSttEngine || configSttEngine;
+	$: effectiveSttEngine = settingsSttEngine || configSttEngine;
 
 	$: supportsBrowserStt =
 		typeof window !== 'undefined' &&
 		('SpeechRecognition' in window || 'webkitSpeechRecognition' in window);
 	$: useWebStt =
-		supportsBrowserStt && !$isApp && (effectiveSttEngine === 'web' || effectiveSttEngine === '');
+		supportsBrowserStt && !$isApp && effectiveSttEngine === 'web';
 	$: autoMuteOnSilence = $settings?.speechAutoMute ?? true;
 
 	// Function to calculate the RMS level from time domain data
@@ -197,14 +199,18 @@
 		detectSound();
 	};
 
-	const onStopHandler = async (audioBlob, ext: string = 'wav') => {
-		// Create a blob from the audio chunks
+		const onStopHandler = async (audioBlob, ext: string = 'wav') => {
+			// Create a blob from the audio chunks
 
-		await tick();
-		const file = blobToFile(audioBlob, `Recording-${dayjs().format('L LT')}.${ext}`);
+			await tick();
+			const file = blobToFile(audioBlob, `Recording-${dayjs().format('L LT')}.${ext}`);
+			if (file.size <= 0) {
+				toast.error($i18n.t('No audio was captured. Please try again.'));
+				return;
+			}
 
-		if (transcribe) {
-			if (useWebStt) {
+			if (transcribe) {
+				if (useWebStt) {
 				// with web stt, we don't need to send the file to the server
 				return;
 			}

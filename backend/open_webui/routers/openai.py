@@ -74,11 +74,27 @@ log = logging.getLogger(__name__)
 # clients to attempt decompression of an already-decoded payload, resulting
 # in ZlibError.  See https://github.com/aio-libs/aiohttp/issues/4462.
 _STRIP_PROXY_HEADERS = frozenset({'Content-Encoding', 'Content-Length', 'Transfer-Encoding'})
+_OPENAI_NON_CHAT_MODEL_ID_FRAGMENTS = (
+    'babbage',
+    'chatgpt-image',
+    'dall-e',
+    'davinci',
+    'embedding',
+    'gpt-image',
+    'tts',
+    'whisper',
+)
 
 
 def _clean_proxy_headers(raw_headers) -> dict:
     """Return a copy of *raw_headers* with stale encoding headers removed."""
     return {k: v for k, v in raw_headers.items() if k not in _STRIP_PROXY_HEADERS}
+
+
+def is_supported_openai_chat_model(model_id: str | None) -> bool:
+    """Return whether an OpenAI /models id should be exposed as a chat model."""
+    model_id = (model_id or '').lower()
+    return bool(model_id) and not any(fragment in model_id for fragment in _OPENAI_NON_CHAT_MODEL_ID_FRAGMENTS)
 
 
 async def send_get_request(
@@ -515,21 +531,6 @@ async def get_all_models(request: Request, user: UserModel) -> dict[str, list]:
             return response
         return None
 
-    def is_supported_openai_models(model_id):
-        if any(
-            name in model_id
-            for name in [
-                'babbage',
-                'dall-e',
-                'davinci',
-                'embedding',
-                'tts',
-                'whisper',
-            ]
-        ):
-            return False
-        return True
-
     def get_merged_models(model_lists):
         log.debug(f'merge_models_lists {model_lists}')
         models = {}
@@ -541,8 +542,8 @@ async def get_all_models(request: Request, user: UserModel) -> dict[str, list]:
 
                     base_url = api_base_urls[idx]
                     hostname = urlparse(base_url).hostname if base_url else None
-                    if hostname == 'api.openai.com' and not is_supported_openai_models(model_id):
-                        # Skip unwanted OpenAI models
+                    if hostname == 'api.openai.com' and not is_supported_openai_chat_model(model_id):
+                        # Skip non-chat OpenAI models from the chat model selector.
                         continue
 
                     if model_id and model_id not in models:
@@ -634,17 +635,7 @@ async def get_models(request: Request, url_idx: int | None = None, user=Depends(
                             response_data['data'] = [
                                 model
                                 for model in response_data.get('data', [])
-                                if not any(
-                                    name in model['id']
-                                    for name in [
-                                        'babbage',
-                                        'dall-e',
-                                        'davinci',
-                                        'embedding',
-                                        'tts',
-                                        'whisper',
-                                    ]
-                                )
+                                if is_supported_openai_chat_model(model.get('id'))
                             ]
 
                         models = response_data
@@ -841,8 +832,12 @@ def apply_zai_glm_reasoning_and_tool_params(payload: dict) -> dict:
         thinking['clear_thinking'] = False
         payload['thinking'] = thinking
 
-    if payload.get('stream') and payload.get('tools') and payload.get('tool_stream') is None:
-        payload['tool_stream'] = True
+    if payload.get('tools'):
+        if payload.get('parallel_tool_calls') is None:
+            payload['parallel_tool_calls'] = True
+
+        if payload.get('stream') and payload.get('tool_stream') is None:
+            payload['tool_stream'] = True
 
     return payload
 

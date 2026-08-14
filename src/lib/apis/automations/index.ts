@@ -9,6 +9,7 @@ export type AutomationData = {
 	prompt: string;
 	model_id: string;
 	rrule: string;
+	reuse_chat?: boolean;
 	terminal?: AutomationTerminalConfig;
 };
 

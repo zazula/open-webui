@@ -1011,6 +1011,7 @@ export const removeDetails = (content, types) => {
 				new RegExp(`<details\\s+type="${type}"[^>]*>.*?<\\/details>`, 'gis'),
 				''
 			);
+			segment = segment.replace(new RegExp(`<details\\s+type="${type}"[^>]*>[\\s\\S]*$`, 'i'), '');
 		}
 		return segment;
 	}).trim();

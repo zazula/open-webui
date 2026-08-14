@@ -2896,6 +2896,7 @@ async def create_automation(
                 prompt=prompt,
                 model_id=model_id,
                 rrule=rrule,
+                reuse_chat=True,
             ),
             is_active=True,
         )
@@ -2962,6 +2963,7 @@ async def update_automation(
         new_prompt = prompt if prompt is not None else automation.data.get('prompt', '')
         new_model_id = model_id if model_id is not None else automation.data.get('model_id', '')
         new_rrule = rrule if rrule is not None else automation.data.get('rrule', '')
+        reuse_chat = automation.data.get('reuse_chat', True) is not False
 
         # Validate RRULE if changed
         if rrule is not None:
@@ -2977,6 +2979,7 @@ async def update_automation(
                 prompt=new_prompt,
                 model_id=new_model_id,
                 rrule=new_rrule,
+                reuse_chat=reuse_chat,
             ),
             is_active=automation.is_active,
         )

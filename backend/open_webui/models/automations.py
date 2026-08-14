@@ -64,6 +64,7 @@ class AutomationData(BaseModel):
     prompt: str
     model_id: str
     rrule: str
+    reuse_chat: Optional[bool] = True
     terminal: Optional[AutomationTerminalConfig] = None
 
 

@@ -1680,6 +1680,12 @@ async def chat_completion(
     metadata = {}
     try:
         model_info = await Models.get_model_by_id(model_id) if model_id else None
+        if not model_info and model_id:
+            model_info = await Models.get_active_model_by_name(model_id)
+            if model_info:
+                model_id = model_info.id
+                form_data['model'] = model_id
+
         model_info_meta = model_info.meta.model_dump() if model_info and model_info.meta else {}
         if not model_item.get('direct', False):
             if model_id in request.app.state.MODELS:

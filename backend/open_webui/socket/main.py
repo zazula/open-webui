@@ -390,14 +390,24 @@ async def user_join(sid, data):
         'last_seen_at': int(time.time()),
     }
 
-    await sio.enter_room(sid, f'user:{user.id}')
+    try:
+        await sio.enter_room(sid, f'user:{user.id}')
+    except KeyError:
+        SESSION_POOL.pop(sid, None)
+        log.debug(f'user-join ignored for disconnected session {sid}')
+        return
 
     # Join all the channels only if user has channels permission
     if user.role == 'admin' or await has_permission(user.id, 'features.channels'):
         channels = await Channels.get_channels_by_user_id(user.id)
         log.debug(f'{channels=}')
         for channel in channels:
-            await sio.enter_room(sid, f'channel:{channel.id}')
+            try:
+                await sio.enter_room(sid, f'channel:{channel.id}')
+            except KeyError:
+                SESSION_POOL.pop(sid, None)
+                log.debug(f'user-join channel attach ignored for disconnected session {sid}')
+                return
 
     return {'id': user.id, 'name': user.name}
 

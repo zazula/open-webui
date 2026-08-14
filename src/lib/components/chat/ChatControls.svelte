@@ -14,7 +14,6 @@
 		terminalServers,
 		mobile,
 		showControls,
-		showCallOverlay,
 		showArtifacts,
 		showEmbeds,
 		settings,
@@ -27,7 +26,6 @@
 	import { toast } from 'svelte-sonner';
 
 	import Controls from './Controls/Controls.svelte';
-	import CallOverlay from './MessageInput/CallOverlay.svelte';
 	import Drawer from '../common/Drawer.svelte';
 	import Artifacts from './Artifacts.svelte';
 	import Embeds from './ChatControls/Embeds.svelte';
@@ -172,18 +170,8 @@
 	const handleMediaQuery = async (e) => {
 		if (e.matches) {
 			largeScreen = true;
-			if ($showCallOverlay) {
-				showCallOverlay.set(false);
-				await tick();
-				showCallOverlay.set(true);
-			}
 		} else {
 			largeScreen = false;
-			if ($showCallOverlay) {
-				showCallOverlay.set(false);
-				await tick();
-				showCallOverlay.set(true);
-			}
 			pane = null;
 		}
 	};
@@ -264,21 +252,16 @@
 		}
 		showArtifacts.set(false);
 		showEmbeds.set(false);
-		if ($showCallOverlay) showCallOverlay.set(false);
 	};
 
 	$: if (paneReady && !chatId) closeHandler();
 
 	// Helper: is a "special" full-screen panel active?
-	$: specialPanel = $showCallOverlay || $showArtifacts || $showEmbeds;
+	$: specialPanel = $showArtifacts || $showEmbeds;
 	$: drawerThemeClass = $showArtifacts ? 'min-h-[100dvh] !bg-white dark:!bg-black' : 'min-h-[100dvh] !bg-white dark:!bg-gray-850';
 	$: paneThemeClass = $showArtifacts ? 'z-10 bg-white dark:bg-black' : 'z-10 bg-white dark:bg-gray-850';
 	$: controlsContainerThemeClass =
-		specialPanel && !$showCallOverlay
-			? $showArtifacts
-				? 'bg-white dark:bg-black'
-				: ''
-			: 'bg-white dark:shadow-lg dark:bg-gray-850';
+		specialPanel ? ($showArtifacts ? 'bg-white dark:bg-black' : '') : 'bg-white dark:shadow-lg dark:bg-gray-850';
 </script>
 
 {#if !largeScreen}
@@ -288,25 +271,11 @@
 				onClose={() => showControls.set(false)}
 				className={drawerThemeClass}
 			>
-			<div class="h-[100dvh] flex flex-col">
-				{#if $showCallOverlay}
-					<div
-						class="h-full max-h-[100dvh] bg-white text-gray-700 dark:bg-black dark:text-gray-300 flex justify-center"
-					>
-						<CallOverlay
-							bind:files
-							{submitPrompt}
-							{stopResponse}
-							{modelId}
-							{chatId}
-							{eventTarget}
-							on:close={() => showControls.set(false)}
-						/>
-					</div>
-				{:else if $showEmbeds}
-					<Embeds />
-				{:else if $showArtifacts}
-					<Artifacts {history} />
+				<div class="h-[100dvh] flex flex-col">
+					{#if $showEmbeds}
+						<Embeds />
+					{:else if $showArtifacts}
+						<Artifacts {history} />
 				{:else}
 					<!-- Controls + Files tabs -->
 					<div class="flex flex-col h-full min-h-0">
@@ -430,27 +399,15 @@
 				<div class="flex max-h-full min-h-full">
 					<div
 						class="w-full {controlsContainerThemeClass} z-40 pointer-events-auto {activeTab ===
-						'files'
-							? ''
-							: 'overflow-y-auto'} scrollbar-hidden"
+							'files'
+								? ''
+								: 'overflow-y-auto'} scrollbar-hidden"
 						id="controls-container"
 					>
-					{#if $showCallOverlay}
-						<div class="w-full h-full flex justify-center">
-							<CallOverlay
-								bind:files
-								{submitPrompt}
-								{stopResponse}
-								{modelId}
-								{chatId}
-								{eventTarget}
-								on:close={() => showControls.set(false)}
-							/>
-						</div>
-					{:else if $showEmbeds}
-						<Embeds overlay={dragged} />
-					{:else if $showArtifacts}
-						<Artifacts {history} overlay={dragged} />
+						{#if $showEmbeds}
+							<Embeds overlay={dragged} />
+						{:else if $showArtifacts}
+							<Artifacts {history} overlay={dragged} />
 					{:else}
 						<!-- Controls + Files tabs -->
 						<div class="flex flex-col h-full min-h-0">

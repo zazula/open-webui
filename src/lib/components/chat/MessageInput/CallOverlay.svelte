@@ -1,17 +1,22 @@
+<script context="module" lang="ts">
+	let sharedAssistantOutputGuardActive = false;
+	let sharedSuppressSpeechUntilMs = 0;
+</script>
+
 <script lang="ts">
-	import {
-		config,
-		isApp,
-		models,
-		settings,
-		showCallOverlay,
-		TTSWorker
-	} from '$lib/stores';
+	import { config, isApp, models, settings, showCallOverlay, TTSWorker } from '$lib/stores';
 	import { onMount, tick, getContext, onDestroy, createEventDispatcher } from 'svelte';
 
 	const dispatch = createEventDispatcher();
 
 	import { blobToFile, removeAllDetails } from '$lib/utils';
+	import {
+		describeMediaError,
+		getAudioSupportSnapshot,
+		reportAudioDebug,
+		summarizeAudioBlob,
+		summarizeAudioResponse
+	} from '$lib/utils/audio';
 	import { generateEmoji } from '$lib/apis';
 	import { synthesizeOpenAISpeech, transcribeAudio } from '$lib/apis/audio';
 
@@ -31,7 +36,22 @@
 		if (!isVoiceTraceEnabled()) {
 			return;
 		}
-		console.debug(`[voice-trace] ${event}`, payload);
+
+		const entry = {
+			at: Date.now(),
+			event,
+			payload
+		};
+
+		if (typeof window !== 'undefined') {
+			const traceWindow = window as typeof window & {
+				__OPEN_WEBUI_VOICE_TRACE_EVENTS?: (typeof entry)[];
+			};
+			traceWindow.__OPEN_WEBUI_VOICE_TRACE_EVENTS =
+				traceWindow.__OPEN_WEBUI_VOICE_TRACE_EVENTS ?? [];
+			traceWindow.__OPEN_WEBUI_VOICE_TRACE_EVENTS.push(entry);
+			window.dispatchEvent(new CustomEvent('open-webui:voice-trace', { detail: entry }));
+		}
 	};
 
 	export let eventTarget: EventTarget;
@@ -40,6 +60,7 @@
 	export let files;
 	export let chatId;
 	export let modelId;
+	export let compact = false;
 
 	let wakeLock = null;
 
@@ -69,7 +90,25 @@
 	let micManualMuted = false;
 	let micAutoMuted = false;
 
+	const isAssistantOutputSuppressed = () =>
+		assistantOutputGuardActive ||
+		sharedAssistantOutputGuardActive ||
+		performance.now() < suppressSpeechUntilMs ||
+		performance.now() < sharedSuppressSpeechUntilMs;
 	const isMicCaptureMuted = () => micManualMuted || micAutoMuted;
+	const isMediaRecorderRecording = () => mediaRecorder?.state === 'recording';
+	const getAudioTrackStates = () =>
+		audioStream?.getAudioTracks().map((track) => ({
+			enabled: track.enabled,
+			muted: track.muted,
+			readyState: track.readyState
+		})) ?? [];
+	const hasLiveAudioInput = () =>
+		getAudioTrackStates().some(
+			(track) => track.enabled && !track.muted && track.readyState === 'live'
+		);
+	const isMicCaptureReady = () =>
+		Boolean(mediaRecorder) && hasLiveAudioInput() && (!useWebStt || Boolean(speechRecognition));
 
 	$: isMuted = micManualMuted || micAutoMuted;
 	$: statusText = (() => {
@@ -125,9 +164,8 @@
 		('SpeechRecognition' in window || 'webkitSpeechRecognition' in window);
 	$: settingsSttEngine = $settings?.audio?.stt?.engine ?? '';
 	$: configSttEngine = $config?.audio?.stt?.engine ?? '';
-	$: effectiveSttEngine = configSttEngine === 'web' ? 'web' : settingsSttEngine || configSttEngine;
-	$: useWebStt =
-		supportsBrowserStt && !$isApp && (effectiveSttEngine === 'web' || effectiveSttEngine === '');
+	$: effectiveSttEngine = settingsSttEngine || configSttEngine;
+	$: useWebStt = supportsBrowserStt && !$isApp && effectiveSttEngine === 'web';
 
 	let videoInputDevices = [];
 	let selectedVideoInputDeviceId = null;
@@ -234,8 +272,16 @@
 	const VISUALIZER_BUFFER_LENGTH = 300;
 	const SPEECH_RMS_THRESHOLD = 0.03;
 	const SILENCE_TIMEOUT_MS = 2000;
+	const POST_ASSISTANT_RESUME_GUARD_MS = 1400;
+	const POST_ASSISTANT_QUIET_READY_MS = 800;
 	const TTS_MONITOR_POLL_INTERVAL_MS = 10;
 	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+	let assistantOutputGuardActive = false;
+	let suppressSpeechUntilMs = 0;
+	let suppressSpeechLogged = false;
+	let requirePostAssistantQuiet = false;
+	let requirePostAssistantQuietLogged = false;
+	let postAssistantQuietStartedAt: number | null = null;
 	const getRecorderMimeType = () => {
 		try {
 			return mediaRecorder?.mimeType || 'audio/webm';
@@ -290,16 +336,57 @@
 		});
 	};
 
-	const createStreamingAudioFromResponse = async (res: Response): Promise<Audio> => {
+	const createStreamingAudioFromResponse = async (
+		res: Response,
+		context: Record<string, unknown> = {}
+	): Promise<Audio> => {
+		const responseDetail = {
+			...context,
+			...summarizeAudioResponse(res),
+			support: getAudioSupportSnapshot(res.headers.get('content-type'))
+		};
+		reportAudioDebug({ stage: 'tts:create-audio:response', detail: responseDetail });
+
 		if (typeof MediaSource === 'undefined' || !res.body || !res.body.getReader) {
 			const blob = await res.blob();
-			return new Audio(URL.createObjectURL(blob));
+			reportAudioDebug({
+				stage: 'tts:create-audio:blob-fallback',
+				detail: {
+					...responseDetail,
+					reason: 'no-media-source-or-stream',
+					...(await summarizeAudioBlob(blob, res.headers.get('content-type')))
+				}
+			});
+			const audio = new Audio(URL.createObjectURL(blob));
+			audio.preload = 'auto';
+			return audio;
 		}
 
 		const mimeType = getAudioMimeTypeFromResponse(res.headers.get('content-type'));
+		reportAudioDebug({
+			stage: 'tts:create-audio:streaming-decision',
+			detail: {
+				...responseDetail,
+				selectedMimeType: mimeType,
+				selectedSupport: getAudioSupportSnapshot(mimeType)
+			}
+		});
+
 		if (!MediaSource.isTypeSupported(mimeType)) {
 			const blob = await res.blob();
-			return new Audio(URL.createObjectURL(blob));
+			reportAudioDebug({
+				stage: 'tts:create-audio:blob-fallback',
+				detail: {
+					...responseDetail,
+					reason: 'selected-mime-unsupported',
+					selectedMimeType: mimeType,
+					selectedSupport: getAudioSupportSnapshot(mimeType),
+					...(await summarizeAudioBlob(blob, res.headers.get('content-type')))
+				}
+			});
+			const audio = new Audio(URL.createObjectURL(blob));
+			audio.preload = 'auto';
+			return audio;
 		}
 
 		const mediaSource = new MediaSource();
@@ -308,6 +395,8 @@
 		const reader = res.body.getReader();
 		let sourceBuffer: SourceBuffer | null = null;
 		let resolved = false;
+		let chunkCount = 0;
+		let totalBytes = 0;
 
 		const ready = new Promise<Audio>((resolve, reject) => {
 			const finalize = () => {
@@ -326,11 +415,24 @@
 
 			const onSourceOpen = async () => {
 				try {
+					reportAudioDebug({
+						stage: 'tts:create-audio:media-source-open',
+						detail: { ...responseDetail, selectedMimeType: mimeType, mediaSourceUrl }
+					});
 					sourceBuffer = mediaSource.addSourceBuffer(mimeType);
 
 					while (true) {
 						const { done, value } = await reader.read();
 						if (done) {
+							reportAudioDebug({
+								stage: 'tts:create-audio:stream-complete',
+								detail: {
+									...responseDetail,
+									selectedMimeType: mimeType,
+									chunkCount,
+									totalBytes
+								}
+							});
 							if (mediaSource.readyState === 'open') {
 								mediaSource.endOfStream();
 							}
@@ -339,6 +441,19 @@
 
 						if (!value || value.byteLength === 0) {
 							continue;
+						}
+
+						chunkCount += 1;
+						totalBytes += value.byteLength;
+						if (chunkCount === 1) {
+							reportAudioDebug({
+								stage: 'tts:create-audio:first-chunk',
+								detail: {
+									...responseDetail,
+									selectedMimeType: mimeType,
+									firstChunkBytes: value.byteLength
+								}
+							});
 						}
 
 						while (sourceBuffer.updating) {
@@ -350,22 +465,62 @@
 						await waitForSourceBufferUpdateEnd(sourceBuffer);
 					}
 				} catch (error) {
+					reportAudioDebug({
+						stage: 'tts:create-audio:stream-error',
+						detail: {
+							...responseDetail,
+							selectedMimeType: mimeType,
+							chunkCount,
+							totalBytes,
+							error: `${error}`
+						}
+					});
 					cleanup();
 					reject(error as Error);
 				}
 			};
 
 			const onSourceEnded = () => {
+				reportAudioDebug({
+					stage: 'tts:create-audio:media-source-ended',
+					detail: {
+						...responseDetail,
+						selectedMimeType: mimeType,
+						chunkCount,
+						totalBytes
+					}
+				});
 				finalize();
 				cleanup();
 			};
 
 			const onSourceError = (error: Event) => {
+				reportAudioDebug({
+					stage: 'tts:create-audio:media-source-error',
+					detail: {
+						...responseDetail,
+						selectedMimeType: mimeType,
+						chunkCount,
+						totalBytes,
+						error: `${error}`,
+						readyState: mediaSource.readyState
+					}
+				});
 				cleanup();
 				reject(new Error(`MediaSource error: ${String(error)}`));
 			};
 
 			const onAudioError = () => {
+				reportAudioDebug({
+					stage: 'tts:create-audio:audio-init-error',
+					detail: {
+						...responseDetail,
+						selectedMimeType: mimeType,
+						chunkCount,
+						totalBytes,
+						error: describeMediaError(audio.error)
+					}
+				});
 				cleanup();
 				reject(new Error('Audio playback initialization failed'));
 			};
@@ -385,6 +540,14 @@
 		await tick();
 		const ext = (audioBlob?.type || '').includes('webm') ? 'webm' : 'wav';
 		const file = blobToFile(audioBlob, `recording.${ext}`);
+		if (file.size <= 0) {
+			logVoiceTrace('stt:upload:skip-empty', {
+				sizeBytes: file.size,
+				path: 'server'
+			});
+			return;
+		}
+
 		const sttStart = performance.now();
 		logVoiceTrace('stt:upload:start', {
 			sizeBytes: file.size,
@@ -420,15 +583,51 @@
 
 			// deep copy the audioChunks array
 			const _audioChunks = audioChunks.slice(0);
+			const hasCapturedAudio = _audioChunks.some((chunk) => chunk?.size > 0);
+
+			if (useWebStt) {
+				await stopSpeechRecognition();
+			}
+
+			const capturedTranscript = transcription.trim();
+			const suppressCapturedInput =
+				isAssistantOutputSuppressed() ||
+				(assistantSpeaking && !($settings?.voiceInterruption ?? false));
+			const shouldSubmitCapturedInput =
+				!suppressCapturedInput &&
+				(confirmed || (useWebStt ? capturedTranscript.length > 0 : hasCapturedAudio));
 
 			audioChunks = [];
 			mediaRecorder = false;
 
-			if (_continue && !isMicCaptureMuted()) {
+			if (
+				suppressCapturedInput &&
+				(confirmed || capturedTranscript.length > 0 || hasCapturedAudio)
+			) {
+				logVoiceTrace('stt:upload:skip-suppressed', {
+					assistantOutputGuardActive,
+					sharedAssistantOutputGuardActive,
+					assistantSpeaking,
+					chatStreaming,
+					confirmed,
+					hasCapturedAudio,
+					capturedTranscriptLength: capturedTranscript.length,
+					remainingResumeGuardMs: Math.max(
+						0,
+						Math.round(
+							Math.max(suppressSpeechUntilMs, sharedSuppressSpeechUntilMs) - performance.now()
+						)
+					)
+				});
+				confirmed = false;
+				transcription = '';
+			}
+
+			if (_continue && !isMicCaptureMuted() && !shouldSubmitCapturedInput) {
 				startRecording();
 			}
 
-			if (confirmed) {
+			if (shouldSubmitCapturedInput) {
 				loading = true;
 				emoji = null;
 
@@ -444,12 +643,10 @@
 				}
 
 				if (useWebStt) {
-					await stopSpeechRecognition();
-					const text = transcription.trim();
 					transcription = '';
 
-					if (text) {
-						const _responses = await submitPrompt(text, { _raw: true });
+					if (capturedTranscript) {
+						const _responses = await submitPrompt(capturedTranscript, { _raw: true });
 						console.log(_responses);
 					}
 				} else {
@@ -472,8 +669,31 @@
 		}
 	};
 
-	const startRecording = async () => {
+	let startRecordingPromise: Promise<void> | null = null;
+
+	const startRecordingInner = async () => {
 		if ($showCallOverlay) {
+			if (isMicCaptureReady()) {
+				logVoiceTrace('mic:start:skip-ready', {
+					mediaRecorderState: mediaRecorder?.state ?? null,
+					audioTrackStates: getAudioTrackStates(),
+					useWebStt,
+					hasSpeechRecognition: Boolean(speechRecognition)
+				});
+				return;
+			}
+
+			if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+				mediaRecorder.onstop = null;
+				mediaRecorder.stop();
+				mediaRecorder = false;
+			}
+
+			if (audioStream && !hasLiveAudioInput()) {
+				audioStream.getAudioTracks().forEach((track) => track.stop());
+				audioStream = null;
+			}
+
 			if (!audioStream) {
 				audioStream = await navigator.mediaDevices.getUserMedia({
 					audio: {
@@ -484,9 +704,22 @@
 				});
 			}
 			mediaRecorder = new MediaRecorder(audioStream);
+			logVoiceTrace('mic:recorder:create', {
+				state: mediaRecorder.state,
+				audioTrackStates: getAudioTrackStates(),
+				useWebStt,
+				hasSpeechRecognition: Boolean(speechRecognition)
+			});
 
 			mediaRecorder.onstart = () => {
 				console.log('Recording started');
+				logVoiceTrace('mic:recorder:start', {
+					state: mediaRecorder?.state ?? null,
+					muted: isMicCaptureMuted(),
+					audioTrackStates: getAudioTrackStates(),
+					useWebStt,
+					hasSpeechRecognition: Boolean(speechRecognition)
+				});
 				audioChunks = [];
 			};
 
@@ -504,19 +737,20 @@
 			if (useWebStt && !speechRecognition) {
 				transcription = '';
 				const webSttStartedAt = performance.now();
-				speechRecognition = new (window.SpeechRecognition || window.webkitSpeechRecognition)();
-				speechRecognition.continuous = true;
-				speechRecognition.interimResults = true;
+				const recognition = new (window.SpeechRecognition || window.webkitSpeechRecognition)();
+				speechRecognition = recognition;
+				recognition.continuous = true;
+				recognition.interimResults = true;
 
 				if ($settings?.audio?.stt?.language) {
-					speechRecognition.lang = $settings.audio.stt.language;
+					recognition.lang = $settings.audio.stt.language;
 				}
 
 				logVoiceTrace('stt:browser:start', {
-					language: speechRecognition.lang
+					language: recognition.lang
 				});
 
-				speechRecognition.onresult = async (event) => {
+				recognition.onresult = async (event) => {
 					const latestResult = event.results[event.results.length - 1];
 					if (latestResult?.isFinal) {
 						const transcript = latestResult[0]?.transcript ?? '';
@@ -531,18 +765,21 @@
 					await tick();
 				};
 
-				speechRecognition.onend = () => {
+				recognition.onend = () => {
 					logVoiceTrace('stt:browser:end', {
 						durationMs: Math.round(performance.now() - webSttStartedAt),
 						totalLength: transcription.length
 					});
+					if (speechRecognition === recognition) {
+						speechRecognition = null;
+					}
 					if (speechEndResolver) {
 						speechEndResolver();
 						speechEndResolver = null;
 					}
 				};
 
-				speechRecognition.onerror = (event) => {
+				recognition.onerror = (event) => {
 					console.log(event);
 					logVoiceTrace('stt:browser:error', {
 						error: event?.error,
@@ -554,19 +791,54 @@
 					stopAudioStream();
 				};
 
-				speechRecognition.start();
+				recognition.start();
 			}
 
 			analyseAudio(audioStream);
 		}
 	};
 
+	const startRecording = async () => {
+		if (startRecordingPromise) {
+			logVoiceTrace('mic:start:skip-inflight', {
+				mediaRecorderState: mediaRecorder?.state ?? null,
+				audioTrackStates: getAudioTrackStates(),
+				useWebStt,
+				hasSpeechRecognition: Boolean(speechRecognition)
+			});
+			return startRecordingPromise;
+		}
+
+		startRecordingPromise = startRecordingInner().finally(() => {
+			startRecordingPromise = null;
+		});
+
+		return startRecordingPromise;
+	};
+
 	const pauseMicCapture = async () => {
 		try {
-			if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-				mediaRecorder.stop();
-			} else {
-				mediaRecorder = false;
+			const recorder = mediaRecorder;
+			mediaRecorder = false;
+
+			if (recorder) {
+				recorder.onstop = null;
+			}
+
+			if (recorder && recorder.state !== 'inactive') {
+				recorder.stop();
+			}
+
+			if (audioStream) {
+				const audioTrackStates = getAudioTrackStates();
+				audioStream.getAudioTracks().forEach((track) => {
+					track.enabled = false;
+					track.stop();
+				});
+				audioStream = null;
+				logVoiceTrace('mic:pause:stop-tracks', {
+					previousAudioTrackStates: audioTrackStates
+				});
 			}
 		} catch (error) {
 			console.log('Error pausing mic capture:', error);
@@ -629,6 +901,42 @@
 					return;
 				}
 
+				if (isMicCaptureMuted()) {
+					hasStartedSpeaking = false;
+					window.requestAnimationFrame(processFrame);
+					return;
+				}
+
+				if (isAssistantOutputSuppressed()) {
+					clearCapturedSpeechState();
+					lastSoundTime = Date.now();
+					if (!suppressSpeechLogged) {
+						suppressSpeechLogged = true;
+						logVoiceTrace('mic:resume:guard:suppress', {
+							assistantOutputGuardActive,
+							sharedAssistantOutputGuardActive,
+							remainingMs: assistantOutputGuardActive
+								? null
+								: Math.round(
+										Math.max(suppressSpeechUntilMs, sharedSuppressSpeechUntilMs) - performance.now()
+									),
+							mediaRecorderState: mediaRecorder?.state ?? null,
+							audioTrackStates: getAudioTrackStates()
+						});
+					}
+					window.requestAnimationFrame(processFrame);
+					return;
+				}
+
+				if (suppressSpeechUntilMs !== 0) {
+					logVoiceTrace('mic:resume:guard:end', {
+						mediaRecorderState: mediaRecorder?.state ?? null,
+						audioTrackStates: getAudioTrackStates()
+					});
+					suppressSpeechUntilMs = 0;
+					suppressSpeechLogged = false;
+				}
+
 				if (assistantSpeaking && !($settings?.voiceInterruption ?? false)) {
 					// Mute the audio if the assistant is speaking
 					analyser.maxDecibels = 0;
@@ -645,14 +953,66 @@
 				// never reaches absolute zero on live microphone streams.
 				rmsLevel = calculateRMS(timeDomainData);
 				const hasSound = rmsLevel >= SPEECH_RMS_THRESHOLD;
-				if (hasSound) {
-					// BIG RED TEXT
-					console.log('%c%s', 'color: red; font-size: 20px;', '🔊 Sound detected');
-					if (mediaRecorder && mediaRecorder.state !== 'recording') {
-						mediaRecorder.start();
+				if (requirePostAssistantQuiet) {
+					if (hasSound) {
+						postAssistantQuietStartedAt = null;
+						clearCapturedSpeechState();
+						lastSoundTime = Date.now();
+						if (!requirePostAssistantQuietLogged) {
+							requirePostAssistantQuietLogged = true;
+							logVoiceTrace('mic:resume:quiet-wait', {
+								rmsLevel,
+								threshold: SPEECH_RMS_THRESHOLD,
+								quietRequiredMs: POST_ASSISTANT_QUIET_READY_MS,
+								mediaRecorderState: mediaRecorder?.state ?? null,
+								audioTrackStates: getAudioTrackStates()
+							});
+						}
+						window.requestAnimationFrame(processFrame);
+						return;
 					}
 
-					if (!hasStartedSpeaking) {
+					const now = performance.now();
+					postAssistantQuietStartedAt ??= now;
+					const quietDurationMs = now - postAssistantQuietStartedAt;
+					if (quietDurationMs < POST_ASSISTANT_QUIET_READY_MS) {
+						window.requestAnimationFrame(processFrame);
+						return;
+					}
+
+					requirePostAssistantQuiet = false;
+					requirePostAssistantQuietLogged = false;
+					postAssistantQuietStartedAt = null;
+					logVoiceTrace('mic:resume:quiet-ready', {
+						rmsLevel,
+						threshold: SPEECH_RMS_THRESHOLD,
+						quietDurationMs: Math.round(quietDurationMs),
+						quietRequiredMs: POST_ASSISTANT_QUIET_READY_MS,
+						mediaRecorderState: mediaRecorder?.state ?? null,
+						audioTrackStates: getAudioTrackStates()
+					});
+				}
+
+					if (hasSound) {
+						// BIG RED TEXT
+						console.log('%c%s', 'color: red; font-size: 20px;', '🔊 Sound detected');
+						if (mediaRecorder && !isMediaRecorderRecording() && hasLiveAudioInput()) {
+							try {
+								mediaRecorder.start();
+							} catch (error) {
+								logVoiceTrace('mic:recorder:start-error', {
+									error: `${error}`,
+									mediaRecorderState: mediaRecorder?.state ?? null,
+									audioTrackStates: getAudioTrackStates(),
+									useWebStt,
+									hasSpeechRecognition: Boolean(speechRecognition)
+								});
+								window.requestAnimationFrame(processFrame);
+								return;
+							}
+						}
+
+						if (!hasStartedSpeaking) {
 						hasStartedSpeaking = true;
 						stopAllAudio();
 					}
@@ -685,6 +1045,7 @@
 	let finishedMessages = {};
 	let currentMessageId = null;
 	let currentUtterance = null;
+	let currentPlaybackAudio: HTMLAudioElement | null = null;
 
 	// Get voice: model-specific > user settings > config default
 	const getVoiceId = () => {
@@ -730,30 +1091,76 @@
 		}
 	};
 
-	const playAudio = (audio) => {
+	const describeAudioElement = (audioElement: HTMLAudioElement | null) =>
+		audioElement
+			? {
+					src: audioElement.src,
+					currentSrc: audioElement.currentSrc,
+					paused: audioElement.paused,
+					muted: audioElement.muted,
+					ended: audioElement.ended,
+					readyState: audioElement.readyState,
+					networkState: audioElement.networkState,
+					currentTime: audioElement.currentTime,
+					duration: Number.isFinite(audioElement.duration) ? audioElement.duration : null,
+					playbackRate: audioElement.playbackRate,
+					volume: audioElement.volume,
+					error: audioElement.error?.message ?? null
+				}
+			: null;
+
+	const playAudio = (audio: HTMLAudioElement) => {
 		if ($showCallOverlay) {
 			return new Promise((resolve) => {
-				const audioElement = document.getElementById('audioElement') as HTMLAudioElement;
+				if (audio) {
+					if (currentPlaybackAudio && currentPlaybackAudio !== audio) {
+						currentPlaybackAudio.pause();
+						currentPlaybackAudio.currentTime = 0;
+					}
 
-				if (audioElement) {
-					audioElement.src = audio.src;
-					audioElement.muted = true;
-					audioElement.playbackRate = $settings.audio?.tts?.playbackRate ?? 1;
+					currentPlaybackAudio = audio;
+					audio.pause();
+					audio.currentTime = 0;
+					audio.muted = true;
+					audio.playbackRate = $settings.audio?.tts?.playbackRate ?? 1;
+					logVoiceTrace('tts:play:browser:state', {
+						stage: 'before-play',
+						audio: describeAudioElement(audio)
+					});
 
-					audioElement
+					audio
 						.play()
 						.then(() => {
-							audioElement.muted = false;
+							audio.muted = false;
+							logVoiceTrace('tts:play:browser:state', {
+								stage: 'play-resolved',
+								audio: describeAudioElement(audio)
+							});
 						})
 						.catch((error) => {
 							console.error(error);
+							logVoiceTrace('tts:play:browser:state', {
+								stage: 'play-rejected',
+								error: `${error}`,
+								audio: describeAudioElement(audio)
+							});
 							resolve(error);
 						});
 
-					audioElement.onended = (e) => {
+					audio.onended = (e) => {
+						if (currentPlaybackAudio === audio) {
+							currentPlaybackAudio = null;
+						}
+						logVoiceTrace('tts:play:browser:state', {
+							stage: 'ended',
+							audio: describeAudioElement(audio)
+						});
 						resolve(e);
 					};
 				} else {
+					logVoiceTrace('tts:play:browser:state', {
+						stage: 'missing-audio-element'
+					});
 					resolve(null);
 				}
 			});
@@ -773,6 +1180,13 @@
 		if (currentUtterance) {
 			speechSynthesis.cancel();
 			currentUtterance = null;
+		}
+
+		if (currentPlaybackAudio) {
+			currentPlaybackAudio.muted = true;
+			currentPlaybackAudio.pause();
+			currentPlaybackAudio.currentTime = 0;
+			currentPlaybackAudio = null;
 		}
 
 		const audioElement = document.getElementById('audioElement');
@@ -856,12 +1270,38 @@
 							durationMs: Math.round(performance.now() - ttsRequestStart)
 						});
 						try {
-							result = await createStreamingAudioFromResponse(res);
+							result = await createStreamingAudioFromResponse(res, {
+								source: 'call-overlay',
+								cacheKey,
+								voiceId,
+								inputLength: content.length
+							});
 						} catch (error) {
 							console.error('Streaming TTS failed, falling back to buffered playback:', error);
+							reportAudioDebug({
+								stage: 'tts:create-audio:streaming-fallback',
+								detail: {
+									source: 'call-overlay',
+									cacheKey,
+									voiceId,
+									inputLength: content.length,
+									error: `${error}`
+								}
+							});
 							const retryRes = await requestTts();
 							if (retryRes) {
 								const blob = await retryRes.blob();
+								reportAudioDebug({
+									stage: 'tts:create-audio:retry-blob',
+									detail: {
+										source: 'call-overlay',
+										cacheKey,
+										voiceId,
+										inputLength: content.length,
+										...summarizeAudioResponse(retryRes),
+										...(await summarizeAudioBlob(blob, retryRes.headers.get('content-type')))
+									}
+								});
 								const blobUrl = URL.createObjectURL(blob);
 								result = new Audio(blobUrl);
 							}
@@ -913,6 +1353,7 @@
 			if (!queue || queue.length === 0) {
 				if (finishedMessages[id]) {
 					assistantSpeaking = false;
+					await releaseAutoMute();
 					console.log(`Audio monitoring and playing stopped for message ID ${id}`);
 					break;
 				}
@@ -985,16 +1426,118 @@
 	const applyAutoMute = async () => {
 		micAutoMuted = true;
 		micManualMuted = false;
+		assistantOutputGuardActive = true;
+		sharedAssistantOutputGuardActive = true;
+		suppressSpeechUntilMs = 0;
+		sharedSuppressSpeechUntilMs = 0;
+		suppressSpeechLogged = false;
+		requirePostAssistantQuiet = false;
+		requirePostAssistantQuietLogged = false;
+		postAssistantQuietStartedAt = null;
+		await pauseMicCapture();
+	};
+
+	const clearCapturedSpeechState = () => {
+		audioChunks = [];
+		confirmed = false;
+		hasStartedSpeaking = false;
+	};
+
+	const startPostAssistantResumeGuard = () => {
+		clearCapturedSpeechState();
+		assistantOutputGuardActive = false;
+		sharedAssistantOutputGuardActive = false;
+		suppressSpeechUntilMs = performance.now() + POST_ASSISTANT_RESUME_GUARD_MS;
+		sharedSuppressSpeechUntilMs = Math.max(sharedSuppressSpeechUntilMs, suppressSpeechUntilMs);
+		suppressSpeechLogged = false;
+		requirePostAssistantQuiet = true;
+		requirePostAssistantQuietLogged = false;
+		postAssistantQuietStartedAt = null;
+		logVoiceTrace('mic:resume:guard:start', {
+			durationMs: POST_ASSISTANT_RESUME_GUARD_MS,
+			quietRequiredMs: POST_ASSISTANT_QUIET_READY_MS,
+			audioTrackStates: getAudioTrackStates(),
+			mediaRecorderState: mediaRecorder?.state ?? null
+		});
+	};
+
+	const releaseAutoMute = async () => {
+		if (!$showCallOverlay || micManualMuted) {
+			logVoiceTrace('mic:resume:skip', {
+				showCallOverlay: $showCallOverlay,
+				micManualMuted,
+				mediaRecorderState: mediaRecorder?.state ?? null
+			});
+			return;
+		}
+
+		const previousRecorderState = mediaRecorder?.state ?? null;
+		assistantSpeaking = false;
+
+		if (!isMicCaptureReady()) {
+			logVoiceTrace('mic:resume:restart', {
+				previousRecorderState,
+				audioTrackStates: getAudioTrackStates(),
+				useWebStt,
+				hasSpeechRecognition: Boolean(speechRecognition)
+			});
+			try {
+				await startRecording();
+			} catch (error) {
+				logVoiceTrace('mic:resume:error', {
+					previousRecorderState,
+					error: `${error}`,
+					audioTrackStates: getAudioTrackStates(),
+					useWebStt,
+					hasSpeechRecognition: Boolean(speechRecognition)
+				});
+				return;
+			}
+
+			if (!isMicCaptureReady()) {
+				logVoiceTrace('mic:resume:not-ready', {
+					previousRecorderState,
+					mediaRecorderState: mediaRecorder?.state ?? null,
+					audioTrackStates: getAudioTrackStates(),
+					useWebStt,
+					hasSpeechRecognition: Boolean(speechRecognition)
+				});
+				return;
+			}
+		} else {
+			logVoiceTrace('mic:resume:already-recording', {
+				previousRecorderState,
+				mediaRecorderState: mediaRecorder?.state ?? null,
+				audioTrackStates: getAudioTrackStates(),
+				useWebStt,
+				hasSpeechRecognition: Boolean(speechRecognition)
+			});
+		}
+
+		micAutoMuted = false;
+		startPostAssistantResumeGuard();
 	};
 
 	const handleMicToggle = async () => {
 		if (isMicCaptureMuted()) {
 			micManualMuted = false;
 			micAutoMuted = false;
+			assistantOutputGuardActive = false;
+			suppressSpeechUntilMs = 0;
+			suppressSpeechLogged = false;
+			requirePostAssistantQuiet = false;
+			requirePostAssistantQuietLogged = false;
+			postAssistantQuietStartedAt = null;
 			await startRecording();
 		} else {
 			micManualMuted = true;
 			micAutoMuted = false;
+			assistantOutputGuardActive = false;
+			suppressSpeechUntilMs = 0;
+			suppressSpeechLogged = false;
+			requirePostAssistantQuiet = false;
+			requirePostAssistantQuietLogged = false;
+			postAssistantQuietStartedAt = null;
 			await pauseMicCapture();
 		}
 	};
@@ -1004,6 +1547,7 @@
 		logVoiceTrace('tts:stream:start', { id });
 
 		chatStreaming = true;
+		sharedAssistantOutputGuardActive = true;
 
 		if (currentMessageId !== id) {
 			console.log(`Received chat start event for message ID ${id}`);
@@ -1030,7 +1574,7 @@
 
 		if (currentMessageId === id) {
 			logVoiceTrace('tts:stream:chunk', { id, contentLength: content?.length ?? 0 });
-				console.log(`Received chat event for message ID ${id}: ${content}`);
+			console.log(`Received chat event for message ID ${id}: ${content}`);
 
 			try {
 				const sanitizedContent = removeAllDetails(
@@ -1075,6 +1619,10 @@
 		finishedMessages[id] = true;
 
 		chatStreaming = false;
+		if (currentMessageId !== id && sharedAssistantOutputGuardActive && !micManualMuted) {
+			assistantSpeaking = false;
+			await releaseAutoMute();
+		}
 	};
 
 	onMount(async () => {
@@ -1086,7 +1634,7 @@
 				console.log(err);
 			}
 
-			if (wakeLock) {
+			if (wakeLock && typeof wakeLock.addEventListener === 'function') {
 				// Add a listener to release the wake lock when the page is unloaded
 				wakeLock.addEventListener('release', () => {
 					// the wake lock has been released
@@ -1095,33 +1643,91 @@
 			}
 		};
 
+		const reconcileMicCapture = async (source: string) => {
+			if (!$showCallOverlay || document.visibilityState !== 'visible' || assistantSpeaking) {
+				return;
+			}
+
+			if (micManualMuted) {
+				return;
+			}
+
+			if (micAutoMuted) {
+				logVoiceTrace('mic:reconcile:release-auto-mute', {
+					source,
+					mediaRecorderState: mediaRecorder?.state ?? null,
+					audioTrackStates: getAudioTrackStates(),
+					useWebStt,
+					hasSpeechRecognition: Boolean(speechRecognition)
+				});
+				await releaseAutoMute();
+				return;
+			}
+
+			if (!isMicCaptureReady()) {
+				logVoiceTrace('mic:reconcile:restart', {
+					source,
+					mediaRecorderState: mediaRecorder?.state ?? null,
+					audioTrackStates: getAudioTrackStates(),
+					useWebStt,
+					hasSpeechRecognition: Boolean(speechRecognition)
+				});
+				await startRecording();
+			}
+		};
+
+		const handleVisibilityChange = async () => {
+			// Re-request the wake lock if the document becomes visible
+			if (wakeLock !== null && document.visibilityState === 'visible') {
+				await setWakeLock();
+			}
+			await reconcileMicCapture('visibilitychange');
+		};
+
+		const handleFocus = async () => {
+			await reconcileMicCapture('focus');
+		};
+
 		if ('wakeLock' in navigator) {
 			await setWakeLock();
 
-			document.addEventListener('visibilitychange', async () => {
-				// Re-request the wake lock if the document becomes visible
-				if (wakeLock !== null && document.visibilityState === 'visible') {
-					await setWakeLock();
-				}
-			});
+			document.addEventListener('visibilitychange', handleVisibilityChange);
 		}
+		window.addEventListener('focus', handleFocus);
 
 		model = $models.find((m) => m.id === modelId);
 
-		startRecording();
+		const chatEventTarget =
+			eventTarget && typeof eventTarget.addEventListener === 'function' ? eventTarget : null;
 
-		eventTarget.addEventListener('chat:start', chatStartHandler);
-		eventTarget.addEventListener('chat', chatEventHandler);
-		eventTarget.addEventListener('chat:finish', chatFinishHandler);
+		chatEventTarget?.addEventListener('chat:start', chatStartHandler);
+		chatEventTarget?.addEventListener('chat', chatEventHandler);
+		chatEventTarget?.addEventListener('chat:finish', chatFinishHandler);
+
+		if (isAssistantOutputSuppressed()) {
+			micAutoMuted = true;
+			assistantOutputGuardActive = sharedAssistantOutputGuardActive;
+			logVoiceTrace('mic:mount:defer-start', {
+				sharedAssistantOutputGuardActive,
+				remainingResumeGuardMs: Math.max(
+					0,
+					Math.round(sharedSuppressSpeechUntilMs - performance.now())
+				)
+			});
+		} else {
+			startRecording();
+		}
 
 		return async () => {
 			await stopAllAudio();
 
 			stopAudioStream();
 
-			eventTarget.removeEventListener('chat:start', chatStartHandler);
-			eventTarget.removeEventListener('chat', chatEventHandler);
-			eventTarget.removeEventListener('chat:finish', chatFinishHandler);
+			chatEventTarget?.removeEventListener('chat:start', chatStartHandler);
+			chatEventTarget?.removeEventListener('chat', chatEventHandler);
+			chatEventTarget?.removeEventListener('chat:finish', chatFinishHandler);
+			document.removeEventListener('visibilitychange', handleVisibilityChange);
+			window.removeEventListener('focus', handleFocus);
 
 			audioAbortController.abort();
 			await tick();
@@ -1139,9 +1745,11 @@
 		await stopCamera();
 
 		await stopAudioStream();
-		eventTarget.removeEventListener('chat:start', chatStartHandler);
-		eventTarget.removeEventListener('chat', chatEventHandler);
-		eventTarget.removeEventListener('chat:finish', chatFinishHandler);
+		if (eventTarget && typeof eventTarget.removeEventListener === 'function') {
+			eventTarget.removeEventListener('chat:start', chatStartHandler);
+			eventTarget.removeEventListener('chat', chatEventHandler);
+			eventTarget.removeEventListener('chat:finish', chatFinishHandler);
+		}
 		audioAbortController.abort();
 
 		await tick();
@@ -1151,33 +1759,26 @@
 </script>
 
 {#if $showCallOverlay}
-	<div class="max-w-lg w-full h-full max-h-[100dvh] flex flex-col justify-between p-3 md:p-6">
-		{#if camera}
+	{#if compact}
+		<div
+			id="compact-call-overlay"
+			class="mx-auto mb-2 flex w-full max-w-5xl items-center gap-3 rounded-2xl border border-gray-200 bg-white px-3 py-2 text-gray-800 shadow-sm dark:border-gray-800 dark:bg-gray-900 dark:text-gray-100"
+		>
 			<button
 				type="button"
-				class="flex justify-center items-center w-full h-20 min-h-20"
+				class="relative flex size-10 shrink-0 items-center justify-center rounded-full bg-gray-100 transition dark:bg-gray-800"
 				on:click={() => {
 					if (assistantSpeaking) {
 						stopAllAudio();
 					}
 				}}
+				aria-label={assistantSpeaking ? $i18n.t('Tap to interrupt') : $i18n.t('Voice mode')}
 			>
 				{#if emoji}
-					<div
-						class="  transition-all rounded-full"
-						style="font-size:{rmsLevel * 100 > 4
-							? '4.5'
-							: rmsLevel * 100 > 2
-								? '4.25'
-								: rmsLevel * 100 > 1
-									? '3.75'
-									: '3.5'}rem;width: 100%; text-align:center;"
-					>
-						{emoji}
-					</div>
+					<span class="text-xl">{emoji}</span>
 				{:else if loading || assistantSpeaking}
 					<svg
-						class="size-12 text-gray-900 dark:text-gray-400"
+						class="size-5 text-gray-700 dark:text-gray-300"
 						viewBox="0 0 24 24"
 						fill="currentColor"
 						xmlns="http://www.w3.org/2000/svg"
@@ -1214,24 +1815,125 @@
 					>
 				{:else}
 					<div
-						class=" {rmsLevel * 100 > 4
-							? ' size-[4.5rem]'
-							: rmsLevel * 100 > 2
-								? ' size-16'
-								: rmsLevel * 100 > 1
-									? 'size-14'
-									: 'size-12'}  transition-all rounded-full bg-cover bg-center bg-no-repeat"
-						style={`background-image: url('${WEBUI_API_BASE_URL}/models/model/profile/image?id=${model?.id}&lang=${$i18n.language}&voice=true');`}
-					/>
+						class="rounded-full bg-cover bg-center bg-no-repeat transition-all"
+						style={`width: ${Math.max(22, Math.min(34, 22 + rmsLevel * 110))}px; height: ${Math.max(22, Math.min(34, 22 + rmsLevel * 110))}px; background-image: url('${WEBUI_API_BASE_URL}/models/model/profile/image?id=${model?.id}&lang=${$i18n.language}&voice=true');`}
+					></div>
 				{/if}
-				<!-- navbar -->
+				<span
+					class="absolute -bottom-0.5 -right-0.5 size-3 rounded-full border-2 border-white {assistantSpeaking
+						? 'bg-sky-500'
+						: loading
+							? 'bg-yellow-500'
+							: isMuted
+								? 'bg-red-500'
+								: 'bg-green-500'} dark:border-gray-900"
+				></span>
 			</button>
-		{/if}
 
-		<div class="flex justify-center items-center flex-1 h-full w-full max-h-full">
-			{#if !camera}
+			<button
+				type="button"
+				class="min-w-0 flex-1 text-left"
+				on:click={() => {
+					if (assistantSpeaking) {
+						stopAllAudio();
+					}
+				}}
+			>
+				<div class="truncate text-sm font-medium">{statusText}</div>
+				<div class="mt-1 h-1 overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800">
+					<div
+						class="h-full rounded-full transition-all {isMuted ? 'bg-red-500' : 'bg-green-500'}"
+						style={`width: ${Math.max(8, Math.min(100, rmsLevel * 900))}%`}
+					></div>
+				</div>
+			</button>
+
+			{#if camera}
+				<div class="hidden h-12 w-20 overflow-hidden rounded-xl bg-black sm:block">
+					<!-- svelte-ignore a11y-media-has-caption -->
+					<video
+						id="camera-feed"
+						autoplay
+						class="h-full w-full object-cover object-center"
+						playsinline
+					></video>
+					<canvas id="camera-canvas" style="display:none;"></canvas>
+				</div>
+			{/if}
+
+			<div class="flex shrink-0 items-center gap-1">
+				<Tooltip content={$i18n.t('Camera')}>
+					<button
+						class="rounded-full p-2 text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-white"
+						type="button"
+						aria-label={camera ? $i18n.t('Stop camera') : $i18n.t('Camera')}
+						on:click={async () => {
+							if (camera) {
+								stopCamera();
+							} else {
+								await navigator.mediaDevices.getUserMedia({ video: true });
+								startCamera();
+							}
+						}}
+						aria-pressed={camera}
+					>
+						<svg
+							xmlns="http://www.w3.org/2000/svg"
+							fill="none"
+							viewBox="0 0 24 24"
+							stroke-width="1.8"
+							stroke="currentColor"
+							class="size-4"
+						>
+							<path
+								stroke-linecap="round"
+								stroke-linejoin="round"
+								d="m15.75 10.5 4.72-4.72a.75.75 0 0 1 1.28.53v11.38a.75.75 0 0 1-1.28.53l-4.72-4.72M4.5 18.75h9a2.25 2.25 0 0 0 2.25-2.25v-9a2.25 2.25 0 0 0-2.25-2.25h-9A2.25 2.25 0 0 0 2.25 7.5v9A2.25 2.25 0 0 0 4.5 18.75Z"
+							/>
+						</svg>
+					</button>
+				</Tooltip>
+
 				<button
 					type="button"
+					class={`rounded-full border p-2 transition ${muteButtonClasses}`}
+					on:click={handleMicToggle}
+					aria-label={muteButtonLabel}
+				>
+					<MicSolid class="size-4" />
+				</button>
+
+				<button
+					class="rounded-full bg-red-500 p-2 text-white transition hover:bg-red-600"
+					on:click={async () => {
+						await stopAudioStream();
+						await stopVideoStream();
+
+						showCallOverlay.set(false);
+						dispatch('close');
+					}}
+					type="button"
+					aria-label={$i18n.t('Close')}
+				>
+					<svg
+						xmlns="http://www.w3.org/2000/svg"
+						viewBox="0 0 20 20"
+						fill="currentColor"
+						class="size-4"
+					>
+						<path
+							d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z"
+						/>
+					</svg>
+				</button>
+			</div>
+		</div>
+	{:else}
+		<div class="max-w-lg w-full h-full max-h-[100dvh] flex flex-col justify-between p-3 md:p-6">
+			{#if camera}
+				<button
+					type="button"
+					class="flex justify-center items-center w-full h-20 min-h-20"
 					on:click={() => {
 						if (assistantSpeaking) {
 							stopAllAudio();
@@ -1242,18 +1944,18 @@
 						<div
 							class="  transition-all rounded-full"
 							style="font-size:{rmsLevel * 100 > 4
-								? '13'
+								? '4.5'
 								: rmsLevel * 100 > 2
-									? '12'
+									? '4.25'
 									: rmsLevel * 100 > 1
-										? '11.5'
-										: '11'}rem;width:100%;text-align:center;"
+										? '3.75'
+										: '3.5'}rem;width: 100%; text-align:center;"
 						>
 							{emoji}
 						</div>
 					{:else if loading || assistantSpeaking}
 						<svg
-							class="size-44 text-gray-900 dark:text-gray-400"
+							class="size-12 text-gray-900 dark:text-gray-400"
 							viewBox="0 0 24 24"
 							fill="currentColor"
 							xmlns="http://www.w3.org/2000/svg"
@@ -1291,171 +1993,257 @@
 					{:else}
 						<div
 							class=" {rmsLevel * 100 > 4
-								? ' size-52'
+								? ' size-[4.5rem]'
 								: rmsLevel * 100 > 2
-									? 'size-48'
+									? ' size-16'
 									: rmsLevel * 100 > 1
-										? 'size-44'
-										: 'size-40'} transition-all rounded-full bg-cover bg-center bg-no-repeat"
+										? 'size-14'
+										: 'size-12'}  transition-all rounded-full bg-cover bg-center bg-no-repeat"
 							style={`background-image: url('${WEBUI_API_BASE_URL}/models/model/profile/image?id=${model?.id}&lang=${$i18n.language}&voice=true');`}
-						/>
+						></div>
 					{/if}
+					<!-- navbar -->
 				</button>
-			{:else}
-				<div class="relative flex video-container w-full max-h-full pt-2 pb-4 md:py-6 px-2 h-full">
-					<!-- svelte-ignore a11y-media-has-caption -->
-					<video
-						id="camera-feed"
-						autoplay
-						class="rounded-2xl h-full min-w-full object-cover object-center"
-						playsinline
-					/>
-
-					<canvas id="camera-canvas" style="display:none;" />
-
-					<div class=" absolute top-4 md:top-8 left-4">
-						<button
-							type="button"
-							class="p-1.5 text-white cursor-pointer backdrop-blur-xl bg-black/10 rounded-full"
-							on:click={() => {
-								stopCamera();
-							}}
-						>
-							<svg
-								xmlns="http://www.w3.org/2000/svg"
-								viewBox="0 0 16 16"
-								fill="currentColor"
-								class="size-6"
-							>
-								<path
-									d="M5.28 4.22a.75.75 0 0 0-1.06 1.06L6.94 8l-2.72 2.72a.75.75 0 1 0 1.06 1.06L8 9.06l2.72 2.72a.75.75 0 1 0 1.06-1.06L9.06 8l2.72-2.72a.75.75 0 0 0-1.06-1.06L8 6.94 5.28 4.22Z"
-								/>
-							</svg>
-						</button>
-					</div>
-				</div>
 			{/if}
-		</div>
 
-		<div class="flex justify-between items-center pb-2 w-full">
-			<div>
-				{#if camera}
-					<VideoInputMenu
-						devices={videoInputDevices}
-						on:change={async (e) => {
-							console.log(e.detail);
-							selectedVideoInputDeviceId = e.detail;
-							await stopVideoStream();
-							await startVideoStream();
+			<div class="flex justify-center items-center flex-1 h-full w-full max-h-full">
+				{#if !camera}
+					<button
+						type="button"
+						on:click={() => {
+							if (assistantSpeaking) {
+								stopAllAudio();
+							}
 						}}
 					>
-						<button class=" p-3 rounded-full bg-gray-50 dark:bg-gray-900" type="button">
-							<svg
-								xmlns="http://www.w3.org/2000/svg"
-								viewBox="0 0 20 20"
-								fill="currentColor"
-								class="size-5"
+						{#if emoji}
+							<div
+								class="  transition-all rounded-full"
+								style="font-size:{rmsLevel * 100 > 4
+									? '13'
+									: rmsLevel * 100 > 2
+										? '12'
+										: rmsLevel * 100 > 1
+											? '11.5'
+											: '11'}rem;width:100%;text-align:center;"
 							>
-								<path
-									fill-rule="evenodd"
-									d="M15.312 11.424a5.5 5.5 0 0 1-9.201 2.466l-.312-.311h2.433a.75.75 0 0 0 0-1.5H3.989a.75.75 0 0 0-.75.75v4.242a.75.75 0 0 0 1.5 0v-2.43l.31.31a7 7 0 0 0 11.712-3.138.75.75 0 0 0-1.449-.39Zm1.23-3.723a.75.75 0 0 0 .219-.53V2.929a.75.75 0 0 0-1.5 0V5.36l-.31-.31A7 7 0 0 0 3.239 8.188a.75.75 0 1 0 1.448.389A5.5 5.5 0 0 1 13.89 6.11l.311.31h-2.432a.75.75 0 0 0 0 1.5h4.243a.75.75 0 0 0 .53-.219Z"
-									clip-rule="evenodd"
-								/>
-							</svg>
-						</button>
-					</VideoInputMenu>
-				{:else}
-					<Tooltip content={$i18n.t('Camera')}>
-						<button
-							class=" p-3 rounded-full bg-gray-50 dark:bg-gray-900"
-							type="button"
-							on:click={async () => {
-								await navigator.mediaDevices.getUserMedia({ video: true });
-								startCamera();
-							}}
-						>
+								{emoji}
+							</div>
+						{:else if loading || assistantSpeaking}
 							<svg
-								xmlns="http://www.w3.org/2000/svg"
-								fill="none"
+								class="size-44 text-gray-900 dark:text-gray-400"
 								viewBox="0 0 24 24"
-								stroke-width="1.5"
-								stroke="currentColor"
-								class="size-5"
+								fill="currentColor"
+								xmlns="http://www.w3.org/2000/svg"
+								><style>
+									.spinner_qM83 {
+										animation: spinner_8HQG 1.05s infinite;
+									}
+									.spinner_oXPr {
+										animation-delay: 0.1s;
+									}
+									.spinner_ZTLf {
+										animation-delay: 0.2s;
+									}
+									@keyframes spinner_8HQG {
+										0%,
+										57.14% {
+											animation-timing-function: cubic-bezier(0.33, 0.66, 0.66, 1);
+											transform: translate(0);
+										}
+										28.57% {
+											animation-timing-function: cubic-bezier(0.33, 0, 0.66, 0.33);
+											transform: translateY(-6px);
+										}
+										100% {
+											transform: translate(0);
+										}
+									}
+								</style><circle class="spinner_qM83" cx="4" cy="12" r="3" /><circle
+									class="spinner_qM83 spinner_oXPr"
+									cx="12"
+									cy="12"
+									r="3"
+								/><circle class="spinner_qM83 spinner_ZTLf" cx="20" cy="12" r="3" /></svg
 							>
-								<path
-									stroke-linecap="round"
-									stroke-linejoin="round"
-									d="M6.827 6.175A2.31 2.31 0 0 1 5.186 7.23c-.38.054-.757.112-1.134.175C2.999 7.58 2.25 8.507 2.25 9.574V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9.574c0-1.067-.75-1.994-1.802-2.169a47.865 47.865 0 0 0-1.134-.175 2.31 2.31 0 0 1-1.64-1.055l-.822-1.316a2.192 2.192 0 0 0-1.736-1.039 48.774 48.774 0 0 0-5.232 0 2.192 2.192 0 0 0-1.736 1.039l-.821 1.316Z"
-								/>
-								<path
-									stroke-linecap="round"
-									stroke-linejoin="round"
-									d="M16.5 12.75a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM18.75 10.5h.008v.008h-.008V10.5Z"
-								/>
-							</svg>
-						</button>
-					</Tooltip>
+						{:else}
+							<div
+								class=" {rmsLevel * 100 > 4
+									? ' size-52'
+									: rmsLevel * 100 > 2
+										? 'size-48'
+										: rmsLevel * 100 > 1
+											? 'size-44'
+											: 'size-40'} transition-all rounded-full bg-cover bg-center bg-no-repeat"
+								style={`background-image: url('${WEBUI_API_BASE_URL}/models/model/profile/image?id=${model?.id}&lang=${$i18n.language}&voice=true');`}
+							></div>
+						{/if}
+					</button>
+				{:else}
+					<div
+						class="relative flex video-container w-full max-h-full pt-2 pb-4 md:py-6 px-2 h-full"
+					>
+						<!-- svelte-ignore a11y-media-has-caption -->
+						<video
+							id="camera-feed"
+							autoplay
+							class="rounded-2xl h-full min-w-full object-cover object-center"
+							playsinline
+						></video>
+
+						<canvas id="camera-canvas" style="display:none;"></canvas>
+
+						<div class=" absolute top-4 md:top-8 left-4">
+							<button
+								type="button"
+								aria-label={$i18n.t('Stop camera')}
+								class="p-1.5 text-white cursor-pointer backdrop-blur-xl bg-black/10 rounded-full"
+								on:click={() => {
+									stopCamera();
+								}}
+							>
+								<svg
+									xmlns="http://www.w3.org/2000/svg"
+									viewBox="0 0 16 16"
+									fill="currentColor"
+									class="size-6"
+								>
+									<path
+										d="M5.28 4.22a.75.75 0 0 0-1.06 1.06L6.94 8l-2.72 2.72a.75.75 0 1 0 1.06 1.06L8 9.06l2.72 2.72a.75.75 0 1 0 1.06-1.06L9.06 8l2.72-2.72a.75.75 0 0 0-1.06-1.06L8 6.94 5.28 4.22Z"
+									/>
+								</svg>
+							</button>
+						</div>
+					</div>
 				{/if}
 			</div>
 
-			<div>
-				<button
-					type="button"
-					on:click={() => {
-						if (assistantSpeaking) {
-							stopAllAudio();
-						}
-					}}
-				>
-					<div class="line-clamp-1 text-sm font-medium">
-						{statusText}
-					</div>
-				</button>
-			</div>
-			<div>
-				<button
-					type="button"
-					class={`px-3 py-2 rounded-full border transition flex items-center gap-2 ${muteButtonClasses}`}
-					on:click={handleMicToggle}
-					aria-label={muteButtonLabel}
-				>
-					<MicSolid class="size-4" />
-					<div class="text-left leading-tight">
-						<div class="text-xs font-semibold">{muteButtonLabel}</div>
-						{#if isMuted}
-							<div class={`text-[11px] ${muteIndicatorClasses}`}>{muteIndicatorText}</div>
-						{/if}
-					</div>
-				</button>
-			</div>
+			<div class="flex justify-between items-center pb-2 w-full">
+				<div>
+					{#if camera}
+						<VideoInputMenu
+							devices={videoInputDevices}
+							on:change={async (e) => {
+								console.log(e.detail);
+								selectedVideoInputDeviceId = e.detail;
+								await stopVideoStream();
+								await startVideoStream();
+							}}
+						>
+							<button
+								class=" p-3 rounded-full bg-gray-50 dark:bg-gray-900"
+								type="button"
+								aria-label={$i18n.t('Switch camera')}
+							>
+								<svg
+									xmlns="http://www.w3.org/2000/svg"
+									viewBox="0 0 20 20"
+									fill="currentColor"
+									class="size-5"
+								>
+									<path
+										fill-rule="evenodd"
+										d="M15.312 11.424a5.5 5.5 0 0 1-9.201 2.466l-.312-.311h2.433a.75.75 0 0 0 0-1.5H3.989a.75.75 0 0 0-.75.75v4.242a.75.75 0 0 0 1.5 0v-2.43l.31.31a7 7 0 0 0 11.712-3.138.75.75 0 0 0-1.449-.39Zm1.23-3.723a.75.75 0 0 0 .219-.53V2.929a.75.75 0 0 0-1.5 0V5.36l-.31-.31A7 7 0 0 0 3.239 8.188a.75.75 0 1 0 1.448.389A5.5 5.5 0 0 1 13.89 6.11l.311.31h-2.432a.75.75 0 0 0 0 1.5h4.243a.75.75 0 0 0 .53-.219Z"
+										clip-rule="evenodd"
+									/>
+								</svg>
+							</button>
+						</VideoInputMenu>
+					{:else}
+						<Tooltip content={$i18n.t('Camera')}>
+							<button
+								class=" p-3 rounded-full bg-gray-50 dark:bg-gray-900"
+								type="button"
+								aria-label={$i18n.t('Camera')}
+								on:click={async () => {
+									await navigator.mediaDevices.getUserMedia({ video: true });
+									startCamera();
+								}}
+							>
+								<svg
+									xmlns="http://www.w3.org/2000/svg"
+									fill="none"
+									viewBox="0 0 24 24"
+									stroke-width="1.5"
+									stroke="currentColor"
+									class="size-5"
+								>
+									<path
+										stroke-linecap="round"
+										stroke-linejoin="round"
+										d="M6.827 6.175A2.31 2.31 0 0 1 5.186 7.23c-.38.054-.757.112-1.134.175C2.999 7.58 2.25 8.507 2.25 9.574V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9.574c0-1.067-.75-1.994-1.802-2.169a47.865 47.865 0 0 0-1.134-.175 2.31 2.31 0 0 1-1.64-1.055l-.822-1.316a2.192 2.192 0 0 0-1.736-1.039 48.774 48.774 0 0 0-5.232 0 2.192 2.192 0 0 0-1.736 1.039l-.821 1.316Z"
+									/>
+									<path
+										stroke-linecap="round"
+										stroke-linejoin="round"
+										d="M16.5 12.75a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM18.75 10.5h.008v.008h-.008V10.5Z"
+									/>
+								</svg>
+							</button>
+						</Tooltip>
+					{/if}
+				</div>
 
-			<div>
-				<button
-					class=" p-3 rounded-full bg-gray-50 dark:bg-gray-900"
-					on:click={async () => {
-						await stopAudioStream();
-						await stopVideoStream();
-
-						console.log(audioStream);
-						console.log(cameraStream);
-
-						showCallOverlay.set(false);
-						dispatch('close');
-					}}
-					type="button"
-				>
-					<svg
-						xmlns="http://www.w3.org/2000/svg"
-						viewBox="0 0 20 20"
-						fill="currentColor"
-						class="size-5"
+				<div>
+					<button
+						type="button"
+						on:click={() => {
+							if (assistantSpeaking) {
+								stopAllAudio();
+							}
+						}}
 					>
-						<path
-							d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z"
-						/>
-					</svg>
-				</button>
+						<div class="line-clamp-1 text-sm font-medium">
+							{statusText}
+						</div>
+					</button>
+				</div>
+				<div>
+					<button
+						type="button"
+						class={`px-3 py-2 rounded-full border transition flex items-center gap-2 ${muteButtonClasses}`}
+						on:click={handleMicToggle}
+						aria-label={muteButtonLabel}
+					>
+						<MicSolid class="size-4" />
+						<div class="text-left leading-tight">
+							<div class="text-xs font-semibold">{muteButtonLabel}</div>
+							{#if isMuted}
+								<div class={`text-[11px] ${muteIndicatorClasses}`}>{muteIndicatorText}</div>
+							{/if}
+						</div>
+					</button>
+				</div>
+
+				<div>
+					<button
+						class=" p-3 rounded-full bg-gray-50 dark:bg-gray-900"
+						aria-label={$i18n.t('Close voice mode')}
+						on:click={async () => {
+							await stopAudioStream();
+							await stopVideoStream();
+
+							console.log(audioStream);
+							console.log(cameraStream);
+
+							showCallOverlay.set(false);
+							dispatch('close');
+						}}
+						type="button"
+					>
+						<svg
+							xmlns="http://www.w3.org/2000/svg"
+							viewBox="0 0 20 20"
+							fill="currentColor"
+							class="size-5"
+						>
+							<path
+								d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z"
+							/>
+						</svg>
+					</button>
+				</div>
 			</div>
 		</div>
-	</div>
+	{/if}
 {/if}
