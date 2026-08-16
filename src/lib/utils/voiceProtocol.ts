@@ -37,6 +37,9 @@ export type VoiceProtocolPlan = {
 	rawDetailsText: string | null;
 	displayText: string | null;
 	voiceText: string | null;
+	// Each item is a complete structured voice record, retained separately so
+	// streaming TTS can preserve record ordering and safely deduplicate repeats.
+	voiceEntries?: string[];
 };
 
 export type VoiceProtocolDisplayResolution = {
@@ -215,7 +218,8 @@ const buildStructuredPartTexts = (parts: VoiceProtocolPart[]) => {
 
 	return {
 		displayText: displayParts.join('\n').trim() || null,
-		voiceText: voiceParts.join(' ').trim() || null
+		voiceText: voiceParts.join(' ').trim() || null,
+		voiceEntries: voiceParts
 	};
 };
 
@@ -616,7 +620,8 @@ export const planVoiceProtocolContent = (
 					rawPreviewText: null,
 					rawDetailsText: null,
 					displayText: normalizedChannel === 'voice' ? null : structured.displayText,
-					voiceText: normalizedChannel === 'display' ? null : structured.voiceText
+					voiceText: normalizedChannel === 'display' ? null : structured.voiceText,
+					voiceEntries: normalizedChannel === 'display' ? [] : structured.voiceEntries
 				};
 			}
 		}
@@ -637,7 +642,8 @@ export const planVoiceProtocolContent = (
 				rawPreviewText: buildPreviewText(structuredArray),
 				rawDetailsText: buildDetailsText(structuredArray),
 				displayText: normalizedChannel === 'voice' ? null : structured.displayText,
-				voiceText: normalizedChannel === 'display' ? null : structured.voiceText
+				voiceText: normalizedChannel === 'display' ? null : structured.voiceText,
+				voiceEntries: normalizedChannel === 'display' ? [] : structured.voiceEntries
 			};
 		}
 
@@ -652,7 +658,8 @@ export const planVoiceProtocolContent = (
 				rawPreviewText: buildPreviewText(partialStructuredArray),
 				rawDetailsText: buildDetailsText(partialStructuredArray),
 				displayText: normalizedChannel === 'voice' ? null : structured.displayText,
-				voiceText: normalizedChannel === 'display' ? null : structured.voiceText
+				voiceText: normalizedChannel === 'display' ? null : structured.voiceText,
+				voiceEntries: normalizedChannel === 'display' ? [] : structured.voiceEntries
 			};
 		}
 
@@ -665,7 +672,8 @@ export const planVoiceProtocolContent = (
 				rawPreviewText: null,
 				rawDetailsText: null,
 				displayText: null,
-				voiceText: null
+				voiceText: null,
+				voiceEntries: []
 			};
 		}
 
@@ -701,7 +709,8 @@ export const planVoiceProtocolContent = (
 			rawPreviewText: null,
 			rawDetailsText: null,
 			displayText: normalizedChannel === 'voice' ? null : text,
-			voiceText: normalizedChannel === 'display' ? null : voiceContent
+			voiceText: normalizedChannel === 'display' ? null : voiceContent,
+			voiceEntries: []
 		};
 	}
 
@@ -717,7 +726,8 @@ export const planVoiceProtocolContent = (
 			rawPreviewText: null,
 			rawDetailsText: null,
 			displayText: normalizedChannel === 'voice' ? null : rawDisplayText,
-			voiceText: normalizedChannel === 'display' ? null : rawVoiceText
+			voiceText: normalizedChannel === 'display' ? null : rawVoiceText,
+			voiceEntries: normalizedChannel === 'display' || !rawVoiceText ? [] : [rawVoiceText]
 		};
 	}
 
@@ -738,7 +748,8 @@ export const planVoiceProtocolContent = (
 			rawPreviewText,
 			rawDetailsText: buildDetailsText(content),
 			displayText: normalizedChannel === 'voice' ? null : structured.displayText,
-			voiceText: normalizedChannel === 'display' ? null : structured.voiceText
+			voiceText: normalizedChannel === 'display' ? null : structured.voiceText,
+			voiceEntries: normalizedChannel === 'display' ? [] : structured.voiceEntries
 		};
 	}
 
@@ -750,7 +761,8 @@ export const planVoiceProtocolContent = (
 		rawPreviewText: null,
 		rawDetailsText: null,
 		displayText: null,
-		voiceText: null
+		voiceText: null,
+		voiceEntries: []
 	};
 };
 

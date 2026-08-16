@@ -69,6 +69,7 @@
 	import { createTemporaryChatId, isTemporaryChatId } from '$lib/utils/chatId';
 	import { getOutputText } from './Messages/structuredOutput';
 	import { planVoiceProtocolContent } from '$lib/utils/voiceProtocol';
+	import { runResponseAutoplayEntryAttempt } from '$lib/utils/responseAutoplay';
 
 	import {
 		archiveChatById,
@@ -1614,6 +1615,21 @@
 			message?.content,
 			$settings?.responseOutputChannel ?? 'both'
 		);
+		if (responseChannelPlan.hasStructuredContent) {
+			void runResponseAutoplayEntryAttempt(
+				message,
+				responseChannelPlan.voiceEntries ?? [],
+				async (content) => {
+					eventTarget.dispatchEvent(
+						new CustomEvent('chat', {
+							detail: { id: message.id, content }
+						})
+					);
+					return true;
+				}
+			);
+			return;
+		}
 		const messageContentParts = getMessageContentParts(
 			responseChannelPlan.voiceText ||
 				getOutputText(message?.output) ||
@@ -2457,7 +2473,11 @@
 				copyToClipboard(visibleContent);
 			}
 
-			if ($settings.responseAutoPlayback && !$showCallOverlay) {
+			if (
+				$settings.responseAutoPlayback &&
+				!$showCallOverlay &&
+				!responseChannelPlan.hasStructuredContent
+			) {
 				await tick();
 				document.getElementById(`speak-button-${message.id}`)?.click();
 			}

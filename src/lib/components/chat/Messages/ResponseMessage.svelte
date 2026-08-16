@@ -19,6 +19,7 @@
 		config,
 		models,
 		settings,
+		showCallOverlay,
 		temporaryChatEnabled,
 		TTSWorker,
 		user
@@ -66,6 +67,10 @@
 	import OutputEditView from './OutputEditView.svelte';
 	import { getOutputText, replaceOutputMessageText, type OutputItem } from './structuredOutput';
 	import { planVoiceProtocolContent } from '$lib/utils/voiceProtocol';
+	import {
+		runResponseAutoplayEntryAttempt,
+		type ResponseAutoplayState
+	} from '$lib/utils/responseAutoplay';
 
 	interface MessageType {
 		id: string;
@@ -207,10 +212,9 @@
 	// particular, do not fall back to `message.content` when a partial record
 	// contains only reasoning or voice; that fallback briefly exposes the raw
 	// transport before the next display record arrives.
-	$: visibleResponseContent =
-		(responseChannelPlan.hasStructuredContent
-			? (responseChannelPlan.displayText ?? '')
-			: responseOutputText || removeAllDetails(message.content ?? ''));
+	$: visibleResponseContent = responseChannelPlan.hasStructuredContent
+		? (responseChannelPlan.displayText ?? '')
+		: responseOutputText || removeAllDetails(message.content ?? '');
 	$: hasResponseContent = Boolean((message.content ?? '').trim() || message.output?.length);
 
 	let edit = false;
@@ -225,6 +229,8 @@
 
 	let loadingSpeech = false;
 	let speakAbort: AbortController | null = null;
+	let structuredAutoplayMessageId = message.id;
+	let structuredAutoplayState: ResponseAutoplayState = {};
 
 	let showRateComment = false;
 
@@ -262,16 +268,25 @@
 			? ($settings?.audio?.tts?.voice ?? $config?.audio?.tts?.voice)
 			: $config?.audio?.tts?.voice);
 
-	const speak = async () => {
+	const speak = async (contentOverride?: string, reset = true): Promise<boolean> => {
 		const content =
-			responseChannelPlan.voiceText || responseChannelPlan.displayText || visibleResponseContent;
+			contentOverride ??
+			responseChannelPlan.voiceText ??
+			responseChannelPlan.displayText ??
+			visibleResponseContent;
 		if (!content.trim().length) {
-			toast.info($i18n.t('No content to speak'));
-			return;
+			if (reset) {
+				toast.info($i18n.t('No content to speak'));
+			}
+			return false;
 		}
 
-		stopAudio();
-		speakAbort = new AbortController();
+		if (reset) {
+			stopAudio();
+			speakAbort = new AbortController();
+		} else if (!speakAbort || speakAbort.signal.aborted) {
+			speakAbort = new AbortController();
+		}
 		const { signal } = speakAbort;
 
 		speaking = true;
@@ -301,6 +316,7 @@
 					speechSynthesis.speak(speech);
 				}
 			}, 100);
+			return true;
 		} else {
 			$audioQueue.setId(`${message.id}`);
 			$audioQueue.setPlaybackRate($settings.audio?.tts?.playbackRate ?? 1);
@@ -316,14 +332,17 @@
 			);
 
 			if (!messageContentParts.length) {
-				toast.info($i18n.t('No content to speak'));
+				if (reset) {
+					toast.info($i18n.t('No content to speak'));
+				}
 				speaking = false;
 				loadingSpeech = false;
-				return;
+				return false;
 			}
 
 			const voiceId = getVoiceId();
 			console.debug('Prepared message content for TTS', messageContentParts, 'voice:', voiceId);
+			let queuedSpeech = false;
 
 			if ($settings.audio?.tts?.engine === 'browser-kokoro') {
 				if (!$TTSWorker) {
@@ -337,7 +356,7 @@
 				}
 
 				for (const [, sentence] of messageContentParts.entries()) {
-					if (signal.aborted) return;
+					if (signal.aborted) return false;
 
 					const url = await $TTSWorker
 						.generate({ text: sentence, voice: voiceId })
@@ -348,16 +367,17 @@
 							loadingSpeech = false;
 						});
 
-					if (signal.aborted) return;
+					if (signal.aborted) return false;
 
 					if (url && speaking) {
 						$audioQueue.enqueue(url);
 						loadingSpeech = false;
+						queuedSpeech = true;
 					}
 				}
 			} else {
 				for (const [, sentence] of messageContentParts.entries()) {
-					if (signal.aborted) return;
+					if (signal.aborted) return false;
 
 					const res = await synthesizeOpenAISpeech(localStorage.token, voiceId, sentence).catch(
 						(error) => {
@@ -368,18 +388,40 @@
 						}
 					);
 
-					if (signal.aborted) return;
+					if (signal.aborted) return false;
 
 					if (res && speaking) {
 						const blob = await res.blob();
 						const url = URL.createObjectURL(blob);
 						$audioQueue.enqueue(url);
 						loadingSpeech = false;
+						queuedSpeech = true;
 					}
 				}
 			}
+
+			return queuedSpeech;
 		}
 	};
+
+	$: if (structuredAutoplayMessageId !== message.id) {
+		structuredAutoplayMessageId = message.id;
+		structuredAutoplayState = {};
+	}
+	// Structured voice records can be complete before later display records. Use
+	// the parsed record list instead of waiting for `message.done`, preserving
+	// order and avoiding duplicate playback across cumulative stream snapshots.
+	$: if (
+		$settings?.responseAutoPlayback &&
+		!$showCallOverlay &&
+		responseChannelPlan.hasStructuredContent
+	) {
+		void runResponseAutoplayEntryAttempt(
+			structuredAutoplayState,
+			responseChannelPlan.voiceEntries ?? [],
+			(content) => speak(content, false)
+		);
+	}
 
 	let preprocessedDetailsCache = [];
 
@@ -845,7 +887,7 @@
 								<ContentRenderer
 									id={`${chatId}-${message.id}`}
 									content={visibleResponseContent}
-					output={renderedOutput}
+									output={renderedOutput}
 									sources={message.sources}
 									floatingButtons={message?.done &&
 										!readOnly &&

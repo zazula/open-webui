@@ -370,6 +370,7 @@ describe('voiceProtocol', () => {
 		expect(plan).not.toBeNull();
 		expect(plan?.hasStructuredContent).toBe(true);
 		expect(plan?.voiceText).toBe('Speak this before completion.');
+		expect(plan?.voiceEntries).toEqual(['Speak this before completion.']);
 		expect(plan?.displayText).toBeNull();
 		expect(plan?.voiceText).not.toContain('reasoning');
 	});
