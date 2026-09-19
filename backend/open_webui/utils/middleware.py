@@ -4825,6 +4825,7 @@ async def streaming_chat_response_handler(response, ctx):
             usage = None
             prior_output = []
             last_response_id = None
+            has_responses_stream_events = False
 
             def full_output():
                 return prior_output + output if prior_output else output
@@ -4908,6 +4909,7 @@ async def streaming_chat_response_handler(response, ctx):
                     nonlocal output
                     nonlocal prior_output
                     nonlocal last_response_id
+                    nonlocal has_responses_stream_events
 
                     response_tool_calls = []
 
@@ -5024,6 +5026,7 @@ async def streaming_chat_response_handler(response, ctx):
                                     )
                                 # Check for Responses API events (type field starts with "response.")
                                 elif data.get('type', '').startswith('response.'):
+                                    has_responses_stream_events = True
                                     response_event_type = data.get('type', '')
                                     response_event_is_delta = response_event_type.endswith('.delta')
                                     output, response_metadata = handle_responses_streaming_event(data, output)
@@ -6295,7 +6298,13 @@ async def streaming_chat_response_handler(response, ctx):
                 }
 
                 if save_to_chat:
-                    if not ENABLE_REALTIME_CHAT_SAVE:
+                    # Chat Completions streams persist their output as each content
+                    # delta arrives. Responses streams have no equivalent write in
+                    # their event branch, so final output must be saved here even
+                    # when real-time saving is enabled. Without this, the browser
+                    # renders the response but its saved assistant node is empty;
+                    # subsequent turns then lose assistant-side conversation context.
+                    if not ENABLE_REALTIME_CHAT_SAVE or has_responses_stream_events:
                         # Save message in the database
                         await Chats.upsert_message_to_chat_by_id_and_message_id(
                             metadata['chat_id'],

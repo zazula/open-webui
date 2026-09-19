@@ -48,6 +48,44 @@ export type VoiceProtocolDisplayResolution = {
 	usedCompletedFallback: boolean;
 };
 
+export type VisualSlide = { id: string; title: string; format: string; text: string };
+
+// Only complete records become slides; incomplete streamed HTML must never execute.
+export const extractVisualSlides = (content: VoiceProtocolContent): VisualSlide[] => {
+	let parts: VoiceProtocolPart[] = [];
+	if (Array.isArray(content)) parts = content;
+	else if (typeof content === 'string') {
+		parts = extractJsonArrayFromString(content) ?? extractPartialJsonArrayFromString(content) ?? [];
+		if (!parts.length) {
+			const record = extractJsonObjectFromString(content);
+			if (record) parts = [record];
+		}
+	}
+
+	const wrapped = extractResponseMessageText(parts);
+	if (wrapped) return extractVisualSlides(wrapped);
+
+	return parts.flatMap((part, index) => {
+		if (!isRecord(part)) return [];
+
+		const legacy = extractLegacyPartChannelAndText(part);
+		const channel = normalizePartChannel(part.channel ?? part.type) ?? legacy?.channel;
+		if (channel !== 'preview') return [];
+
+		const text = extractStructuredPartText(part) ?? legacy?.text;
+		if (!text) return [];
+
+		return [
+			{
+				id: String(index),
+				title: toOptionalText(part.title) ?? 'Visual',
+				format: typeof part.format === 'string' ? part.format.toLowerCase() : 'markdown',
+				text
+			}
+		];
+	});
+};
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === 'object' && value !== null && !Array.isArray(value);
 

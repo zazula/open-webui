@@ -269,11 +269,12 @@
 			: $config?.audio?.tts?.voice);
 
 	const speak = async (contentOverride?: string, reset = true): Promise<boolean> => {
-		const content =
-			contentOverride ??
-			responseChannelPlan.voiceText ??
-			responseChannelPlan.displayText ??
-			visibleResponseContent;
+		// "Read Aloud" speaks the rendered display channel only. Voice records are
+		// delivered as audio during voice conversations, so reading the voice
+		// channel here would repeat text the user has already heard. Plain-text
+		// replies (no voice protocol) must still be read in full.
+		const content = contentOverride ?? responseChannelPlan.displayText ?? visibleResponseContent;
+
 		if (!content.trim().length) {
 			if (reset) {
 				toast.info($i18n.t('No content to speak'));
